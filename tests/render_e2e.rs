@@ -411,3 +411,32 @@ e2e!(e20_auto_render_escalation_keeps_header, {
     assert!(page.iter().all(|r| r.contains(AUTH_SENT)), "{page:?}");
     assert!(s.requests_to("/api/data")[0].contains(AUTH_SENT));
 });
+
+e2e!(
+    e21_render_header_stays_dropped_when_other_origin_navigates_back,
+    {
+        let other = start(vec![Route::html(
+            "/landing",
+            "<script>location.href='http://127.0.0.1:'+location.hash.slice(1)+'/static'</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                redirect("/old", other.url(&format!("/landing#{port}"))),
+                static_article(),
+            ]
+        });
+        let (code, out, err) = webgrab(&[
+            &s.url("/old"),
+            "--render",
+            "--allow-private",
+            "--no-robots",
+            "-H",
+            AUTH,
+        ]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(SENTINEL_STATIC), "{out}");
+        let back = s.requests_to("/static");
+        assert!(!back.is_empty());
+        assert!(back.iter().all(|r| !r.contains("s3cr3t")), "{back:?}");
+    }
+);

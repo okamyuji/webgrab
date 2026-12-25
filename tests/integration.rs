@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{redirect, start, static_article};
+use common::{redirect, start, start_with, static_article};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -331,6 +331,25 @@ fn header_is_dropped_with_warning_on_cross_origin_redirect() {
     assert_eq!(landed.len(), 1);
     assert!(!landed[0].contains("s3cr3t"), "{landed:?}");
     assert!(err.contains("webgrab: warn=header-dropped"), "{err}");
+}
+
+#[test]
+fn header_stays_dropped_when_other_origin_redirects_back() {
+    // 途中の別オリジンが選んだURLへ、認証済みの要求を出させない
+    let mut other = None;
+    let s = start_with(|port| {
+        let hop = other.insert(start(vec![redirect(
+            "/hop",
+            format!("http://127.0.0.1:{port}/static"),
+        )]));
+        vec![redirect("/old", hop.url("/hop")), static_article()]
+    });
+    let (code, _out, err) = run_webgrab(&[&s.url("/old"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/old")[0].contains(AUTH_SENT));
+    let back = s.requests_to("/static");
+    assert_eq!(back.len(), 1);
+    assert!(!back[0].contains("s3cr3t"), "{back:?}");
 }
 
 #[test]

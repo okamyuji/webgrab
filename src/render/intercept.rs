@@ -48,9 +48,6 @@ pub(super) struct Shared {
     pub(super) allow_private: bool,
     pub(super) main_frame: FrameId,
     pub(super) headers: Arc<OriginHeaders>,
-    /// 表示中のページが`headers`の対象オリジンか。別オリジンのページが対象オリジンへ
-    /// 出す要求に認証情報を貸さないために見る
-    pub(super) main_trusted: AtomicBool,
 }
 
 /// interceptが受け取ったイベントの処理完了を最大500ms待つ（設計§4.2 手順6）。
@@ -137,13 +134,9 @@ pub(super) async fn host_denial(
 fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
     let url = Url::parse(&ev.request.url).ok()?;
     let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
-        let h = sh.headers.for_main(&url);
-        sh.main_trusted.store(h.is_some(), Ordering::SeqCst);
-        h
-    } else if sh.main_trusted.load(Ordering::SeqCst) {
-        sh.headers.for_url(&url)
+        sh.headers.for_main(&url)
     } else {
-        None
+        sh.headers.for_url(&url)
     }?;
     let original = ev.request.headers.inner().as_object()?;
     let kept = original
@@ -178,7 +171,6 @@ pub(super) async fn install(
         allow_private: opts.allow_private,
         main_frame,
         headers: opts.headers.clone(),
-        main_trusted: AtomicBool::new(false),
     });
 
     page.execute(EnableParams::default())

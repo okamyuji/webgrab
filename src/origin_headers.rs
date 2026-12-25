@@ -23,7 +23,7 @@ const FORBIDDEN: [&str; 10] = [
 pub struct OriginHeaders {
     origin: Origin,
     headers: HeaderMap,
-    warned: AtomicBool,
+    dropped: AtomicBool,
 }
 
 impl OriginHeaders {
@@ -52,26 +52,32 @@ impl OriginHeaders {
         Ok(Self {
             origin: url.origin(),
             headers,
-            warned: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
         })
     }
 
-    /// `url`へ送ってよいヘッダー。指定が無いか別オリジンなら`None`
+    /// `url`へ送ってよいヘッダー、指定なし・別オリジン・`for_main`で外した後は`None`
     pub fn for_url(&self, url: &Url) -> Option<&HeaderMap> {
-        (!self.headers.is_empty() && url.origin() == self.origin).then_some(&self.headers)
+        (!self.headers.is_empty()
+            && !self.dropped.load(Ordering::SeqCst)
+            && url.origin() == self.origin)
+            .then_some(&self.headers)
     }
 
-    /// ページ本体の取得先に対する`for_url`。別オリジンで外したことを1回だけ通知する
+    /// ページ本体の取得先に対する`for_url`
+    /// 別オリジンへ出たら以後は元のオリジンへ戻っても付けない
+    /// 途中のサイトが選んだ要求に認証情報を貸さないため
     pub fn for_main(&self, url: &Url) -> Option<&HeaderMap> {
-        let found = self.for_url(url);
-        if found.is_none() && !self.headers.is_empty() && !self.warned.swap(true, Ordering::SeqCst)
+        if !self.headers.is_empty()
+            && url.origin() != self.origin
+            && !self.dropped.swap(true, Ordering::SeqCst)
         {
             eprintln!(
                 "webgrab: warn=header-dropped reason=cross-origin origin={}",
                 url.origin().ascii_serialization()
             );
         }
-        found
+        self.for_url(url)
     }
 }
 

@@ -67,7 +67,7 @@ reqwestの自動リダイレクトは無効化（`redirect::Policy::none()`）�
 
 - 静的経路は手動リダイレクトの各ホップで判定する。robots.txtの取得には付けない
 - render経路はFetch interceptionの`continueRequest`で付ける。CDPの`headers`は全置換なので、Chromeが組んだヘッダーに利用者ヘッダーを足して渡す（同名は利用者の値が優先）。全オリジンに送る`Network.setExtraHTTPHeaders`は使わない
-- render経路のサブリソースには、表示中のページも対象オリジンにあるときだけ付ける。別オリジンへ転送された先のページが、対象オリジンへ認証済みの要求を出せないようにするためである
+- ページ本体の要求が一度でも別オリジンへ出たら、以後は元のオリジンへ戻る要求やサブリソースにも付けない。途中のサイトが選んだURLへ、認証済みの要求を出させないためである（A→B→Aの往復を含む）
 - `--auto-render`は静的経路の`final_url`を描画するが、判定の基準は利用者が指定したURLのままとする
 - ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=cross-origin origin=<origin>`を1回だけ出す
 - 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する

@@ -305,6 +305,7 @@ jobs:
 | 版 | 日付 | 変更 |
 |---|---|---|
 | 1.0 | 2026-08-27 | 初版 |
+| 1.7 | 2026-12-25 | 対象外の記述を改訂。`--header`によるヘッダーの明示指定は04-design.md §3.2で対象とし、ログイン操作とブラウザに保存されたCookieの利用は対象外のままとした |
 | 1.6 seal | 2026-08-27 | 実装前probe(13)〜(15)の補遺。分離ワールドは`goto`後に作成、DOM HTMLの取得を`page.content()`から分離ワールド評価へ変更（ページ側のgetter上書きによる偽装を防ぐ）、`tokio::sync`は変更不要 |
 | 1.5 seal | 2026-08-27 | Round 4（最終）反映。終了コード8を`drive`の結果によらず先に評価する単一経路、`content()`前のDOM長評価（JSによるDOM膨張の上限）、分離ワールドでのevaluate、メインフレームIDの取得時期と失敗時の終了コード7、interceptの個別タスク化とホスト判定キャッシュ、プロキシ遮断の`warn=netguard-blocked`通知、deadline基準の実効waitとskip閾値5秒、`fallback_reason(phase, err)`、`--wait-ms`の`Option`化、`shell_quote`の共有、文字境界での切り詰め、htmlの`-->`ガード、OOPIF/Service Workerの限界を定量で明記（probe(10)〜(12)）、`tests/common`のバイト本文と任意ヘッダ、`tests/fixtures/big_gzip.html.gz`、dom_bomb fixtureとE15、E2の`--wait-ms 8000`、`ubuntu-24.04`固定、YAML内のSHAピン留めと`persist-credentials: false`と機械検証、§4.5に04 §3.1/§4/§5 `--max-bytes`/§6/§8の更新を追加、SKILL終了コード表と`--no-sandbox`注記、README文言 |
 | 1.4 | 2026-08-27 | Round 3所見を一次情報（コード・crateソース・probe）で検証し全件正当と確認（§1 probe(7)〜(9)）。render経路の`--max-bytes`を`Network.dataReceived.data_length`（展開後）の合計で計上する主判定に変更し、プロキシのワイヤ計上を第二の保険に位置づけ（gzip爆弾の根本対処）。E13/E14とbig_gzip fixture、`DecodedBudget`単体を追加 |
