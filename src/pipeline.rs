@@ -528,7 +528,12 @@ fn assemble(cli: &Cli, acq: Acquired, status: RenderStatus, chars: CharCounts) -
         rendered_chars: chars.rendered_chars,
         suspected_block_page: stage.block_word,
     };
-    let extra = cli::extra_flags(cli, status);
+    let mut extra = cli::extra_flags(cli, status);
+    // 別オリジンの続きに`--header`を載せると、値を戻した利用者がそこへ認証情報を送ってしまう
+    let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
+    if origin(&meta.url) != origin(&cli.url) {
+        extra.retain(|f| !f.starts_with("--header "));
+    }
     Ok(output::render(
         output_format(cli),
         &meta,

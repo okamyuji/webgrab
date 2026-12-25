@@ -74,8 +74,8 @@ reqwestの自動リダイレクトは無効化（`redirect::Policy::none()`）�
 - ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=<cross-origin|page-navigation> origin=<遷移先のorigin>`を1回だけ出す
 - `Referer`が別オリジンの要求には付けない。別オリジンのCSSが`@import`や`url()`で選んだ要求が該当する。`Referer`が無い要求には付ける（`no-referrer`を返すサイトのAPI呼び出しを壊さないため）。このため、`no-referrer`を返す別オリジンのCSSが選んだGETには付く。応答はそのCSSの提供元から読めない
 - `--header`を指定したrender経路ではHTTPキャッシュを無効にする。認証済みの応答がキャッシュに残ると、同一サイトの別オリジンiframeが読めるためである
-- `--map`では、起点ページと、起点と同一オリジンのsitemapに付ける。`Sitemap:`行を読むためのrobots.txt、別オリジンのsitemap、別オリジンのsitemap indexが挙げたURLには付けない
-- 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する
+- `--map`では、起点ページと、起点と同一オリジンのsitemapに付ける。`Sitemap:`行を読むためのrobots.txt、別オリジンのsitemap、別オリジンのsitemap indexや、別オリジンへ転送されたrobots.txtが挙げたURLには付けない。送信をやめるかどうかはsitemapごとに判断し、1件の転送が他のsitemapに影響しないようにする
+- 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する。最終URLが別オリジンなら`--header`自体を載せない。値を戻して実行すると、外したはずのオリジンへ認証情報を送るためである
 - OOPIF（別サイトのiframe）・Service Worker・WebSocketの通信はFetch interceptionに現れないため、付かない
 
 ## 4. アーキテクチャ

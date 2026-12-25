@@ -1326,6 +1326,27 @@ fn header_value_is_redacted_in_continuation_command() {
 }
 
 #[test]
+fn continuation_command_for_other_origin_has_no_header_to_restore() {
+    // 案内どおり値を戻して実行すると、外したはずの別オリジンへ認証情報が届く
+    let other = start(vec![static_article()]);
+    let s = start(vec![redirect("/old", other.url("/static"))]);
+    let (code, out, err) = run_webgrab(&[
+        &s.url("/old"),
+        "--allow-private",
+        "--max-chars",
+        "20",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("continue: webgrab '{}'", other.url("/static"))),
+        "{out}"
+    );
+    assert!(!out.contains("--header"), "{out}");
+}
+
+#[test]
 fn invalid_headers_exit_2_without_leaking_value() {
     for bad in [
         "s3cr3t-token",

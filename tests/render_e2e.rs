@@ -663,6 +663,7 @@ e2e!(
         render_with_auth(&s.url("/page"));
         assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
         let action = s.requests_to("/action");
+        assert_eq!(action.len(), 1, "差し替えが成立していない");
         assert!(action.iter().all(|r| !r.contains("s3cr3t")), "{action:?}");
     }
 );

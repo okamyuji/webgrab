@@ -50,10 +50,10 @@ pub async fn collect(
             .await
         {
             // indexの子がまたindexならたどらない（1段だけ）。中身も読まない。
-            Ok(xml) if nested && kind(&xml) == Kind::Index => nested_indexes += 1,
-            Ok(xml) => {
+            Ok((xml, _)) if nested && kind(&xml) == Kind::Index => nested_indexes += 1,
+            Ok((xml, stayed)) => {
                 for child in classify(&xml, list, &relative) {
-                    pending.offer(child, true, auth, fetched);
+                    pending.offer(child, true, auth && stayed, fetched);
                 }
             }
             Err(e) => warn_failed(&url, &e),
@@ -131,11 +131,11 @@ async fn initial_sitemaps(
 ) {
     let mut declared = false;
     if let Ok(robots_url) = start.join("/robots.txt")
-        && let Ok(text) = budget.get(&robots_url, base, false, true, false).await
+        && let Ok((text, stayed)) = budget.get(&robots_url, base, false, true, false).await
     {
         for url in robots_sitemaps(&text).filter_map(|s| absolute(s, relative)) {
             declared = true;
-            pending.offer(url, false, true, 0);
+            pending.offer(url, false, stayed, 0);
         }
     }
     if !declared && let Ok(url) = start.join("/sitemap.xml") {
@@ -184,6 +184,7 @@ impl Budget {
         }
     }
 
+    /// 戻り値の`bool`は、転送の途中で`url`のオリジンを一度も離れなかったか
     /// 残りの期限とバイト数の範囲で`url`を取得し、UTF-8として読む（sitemapの規約はUTF-8）。
     /// `--allow-private`は利用者が起点に与えたものなので、起点と別オリジンの取得には渡さない。
     /// robots.txtやsitemap indexが内部アドレスを指しても、そこへは要求を出さない。
@@ -194,12 +195,12 @@ impl Budget {
         check_robots: bool,
         same_origin: bool,
         auth: bool,
-    ) -> Result<String, WebgrabError> {
-        let headers = if auth {
-            base.headers.clone()
+    ) -> Result<(String, bool), WebgrabError> {
+        let headers = Arc::new(if auth {
+            base.headers.fork()
         } else {
-            Arc::new(OriginHeaders::parse(url, &[])?)
-        };
+            OriginHeaders::parse(url, &[])?
+        });
         let opts = FetchOptions {
             user_agent: base.user_agent.clone(),
             timeout: self.deadline.saturating_duration_since(Instant::now()),
@@ -208,12 +209,13 @@ impl Budget {
             check_robots,
             allow_xml: true,
             redirect_home: self.home.clone(),
-            headers,
+            headers: headers.clone(),
         };
         match fetch::fetch(url.as_str(), &opts).await {
             Ok(f) => {
                 self.bytes_left = self.bytes_left.saturating_sub(f.consumed_bytes);
-                Ok(String::from_utf8_lossy(&f.body).into_owned())
+                let text = String::from_utf8_lossy(&f.body).into_owned();
+                Ok((text, !headers.is_dropped()))
             }
             Err(e) => {
                 self.bytes_left = self.bytes_left.saturating_sub(e.consumed);

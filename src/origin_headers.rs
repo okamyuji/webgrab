@@ -60,11 +60,23 @@ impl OriginHeaders {
         self.headers.is_empty()
     }
 
+    /// 別の転送の連鎖に使う複製、ここまでに外していれば外したまま引き継ぐ
+    pub fn fork(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            headers: self.headers.clone(),
+            dropped: AtomicBool::new(self.is_dropped()),
+        }
+    }
+
+    /// `for_main`に渡したURLが一度でも対象オリジンを離れたか
+    pub fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
     /// `url`へ送ってよいヘッダー、指定なし・別オリジン・`for_main`で外した後は`None`
     pub fn for_url(&self, url: &Url) -> Option<&HeaderMap> {
-        (!self.headers.is_empty()
-            && !self.dropped.load(Ordering::SeqCst)
-            && url.origin() == self.origin)
+        (!self.headers.is_empty() && !self.is_dropped() && url.origin() == self.origin)
             .then_some(&self.headers)
     }
 
@@ -80,7 +92,7 @@ impl OriginHeaders {
 
     /// 以後どの要求にも付けない、最初の1回だけ理由と遷移先を通知する
     pub fn drop_for(&self, reason: &str, url: &Url) {
-        if !self.headers.is_empty() && !self.dropped.swap(true, Ordering::SeqCst) {
+        if !self.dropped.swap(true, Ordering::SeqCst) && !self.headers.is_empty() {
             eprintln!(
                 "webgrab: warn=header-dropped reason={reason} origin={}",
                 url.origin().ascii_serialization()

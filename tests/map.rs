@@ -569,3 +569,45 @@ fn map_sends_header_to_same_origin_sitemaps_only() {
     // --allow-privateは別オリジンへ及ばないため、127.0.0.1の別ポートには要求自体が出ない
     assert!(other.requests_to("/other.xml").is_empty());
 }
+
+const AUTH: &str = "Authorization: Bearer s3cr3t-token";
+
+#[test]
+fn map_does_not_send_header_to_sitemap_declared_by_redirected_robots() {
+    // 同じホストの別ポートへの転送はたどるが、そこが選んだURLは信用しない
+    let mut other = None;
+    let s = common::start_with(|port| {
+        let other = other.insert(common::start(vec![typed(
+            "/r.txt",
+            format!("Sitemap: http://127.0.0.1:{port}/chosen.xml\n"),
+            "text/plain",
+        )]));
+        vec![
+            common::redirect("/robots.txt", other.url("/r.txt")),
+            Route::html("/", PAGE),
+            xml("/chosen.xml", urlset(&[])),
+        ]
+    });
+    let (code, _out, stderr) = run(&[&s.url("/"), "--allow-private", "--map", "-H", AUTH]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let got = s.requests_to("/chosen.xml");
+    assert_eq!(got.len(), 1, "stderr={stderr}");
+    assert!(!got[0].contains("s3cr3t"), "{got:?}");
+}
+
+#[test]
+fn map_keeps_header_for_other_sitemaps_after_one_is_redirected_away() {
+    let other = common::start(vec![xml("/away.xml", urlset(&[]))]);
+    let s = common::start(vec![
+        robots("Sitemap: {origin}/one.xml\nSitemap: {origin}/two.xml\n"),
+        Route::html("/", PAGE),
+        common::redirect("/one.xml", other.url("/away.xml")),
+        xml("/two.xml", urlset(&[])),
+    ]);
+    let (code, _out, stderr) = run(&[&s.url("/"), "--allow-private", "--map", "-H", AUTH]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let away = other.requests_to("/away.xml");
+    assert_eq!(away.len(), 1, "stderr={stderr}");
+    assert!(!away[0].contains("s3cr3t"), "{away:?}");
+    assert!(s.requests_to("/two.xml")[0].contains("bearer s3cr3t-token"));
+}

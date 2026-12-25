@@ -166,6 +166,9 @@ async fn sent_by_goto_document(sh: &Shared, id: &str) -> bool {
 /// 利用者ヘッダーを足した要求ヘッダー全体を返す。付けない要求では`None`（Chrome任せ）
 /// CDPの`headers`は差分でなく全置換なので、元のヘッダーも載せる
 async fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
+    if sh.headers.is_empty() {
+        return None;
+    }
     let url = Url::parse(&ev.request.url).ok()?;
     let id = ev
         .network_id
