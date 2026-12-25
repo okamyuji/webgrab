@@ -3,8 +3,9 @@
 
 use crate::content_encoding::{self, Coding, DecodeError, Decoder};
 use crate::error::{ExitCode, Result, WebgrabError};
-use crate::{netguard, robots::Robots};
+use crate::{netguard, origin_headers::OriginHeaders, robots::Robots};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
@@ -59,6 +60,7 @@ pub struct FetchOptions {
     pub max_bytes: u64,
     pub allow_private: bool,
     pub check_robots: bool,
+    pub headers: Arc<OriginHeaders>,
     /// `application/xml`と`text/xml`も受ける（`--map`のsitemap取得だけで使う）。
     pub allow_xml: bool,
     /// `Some(home)`なら、転送は今のホストか`home`へだけたどる（`--map`のsitemap取得で
@@ -353,7 +355,11 @@ async fn fetch_hops(url_str: &str, opts: &FetchOptions) -> Result<Fetched> {
 
         let client = build_body_client(opts, &host, addr)?;
 
-        let resp = client.get(current.as_str()).send().await.map_err(|e| {
+        let mut req = client.get(current.as_str());
+        if let Some(h) = opts.headers.for_main(&current) {
+            req = req.headers(h.clone());
+        }
+        let resp = req.send().await.map_err(|e| {
             WebgrabError::new(ExitCode::Network, "request failed").with_detail(e.to_string())
         })?;
 
@@ -548,6 +554,9 @@ mod tests {
             check_robots: true,
             allow_xml: false,
             redirect_home: None,
+            headers: Arc::new(
+                OriginHeaders::parse(&Url::parse("http://example.com").unwrap(), &[]).unwrap(),
+            ),
         }
     }
 

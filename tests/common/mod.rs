@@ -51,11 +51,24 @@ impl Route {
 pub struct Server {
     pub port: u16,
     stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{}", self.port, path)
+    }
+
+    /// `path`宛に届いた要求ヘッダ全文（受信順、小文字化済み）
+    pub fn requests_to(&self, path: &str) -> Vec<String> {
+        let line = format!("{path} http/1.1");
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.lines().next().is_some_and(|l| l.ends_with(&line)))
+            .cloned()
+            .collect()
     }
 }
 
@@ -70,12 +83,17 @@ impl Drop for Server {
 
 /// 任意回数の要求に応答するサーバ。ルートはArcで共有し、接続ごとの複製をしない。
 pub fn start(routes: Vec<Route>) -> Server {
+    start_with(|_| routes)
+}
+
+/// 自分のポート番号をルートに埋め込みたいとき用
+pub fn start_with(routes: impl FnOnce(u16) -> Vec<Route>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
     // 本文はポートが決まる前に作るので、自分自身を指す絶対URLは`{origin}`と書いておく。
     let origin = format!("http://127.0.0.1:{port}");
-    let routes: Vec<Route> = routes
+    let routes: Vec<Route> = routes(port)
         .into_iter()
         .map(|r| Route {
             body: with_origin(r.body, &origin),
@@ -84,6 +102,8 @@ pub fn start(routes: Vec<Route>) -> Server {
         .collect();
     let routes = Arc::new(routes);
     let stop_t = stop.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_t = requests.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             if stop_t.load(Ordering::SeqCst) {
@@ -94,11 +114,15 @@ pub fn start(routes: Vec<Route>) -> Server {
                 thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            let routes = routes.clone();
-            thread::spawn(move || serve_one(stream, &routes));
+            let (routes, requests) = (routes.clone(), requests_t.clone());
+            thread::spawn(move || serve_one(stream, &routes, &requests));
         }
     });
-    Server { port, stop }
+    Server {
+        port,
+        stop,
+        requests,
+    }
 }
 
 fn with_origin(body: Vec<u8>, origin: &str) -> Vec<u8> {
@@ -120,10 +144,11 @@ fn with_origin(body: Vec<u8>, origin: &str) -> Vec<u8> {
     out
 }
 
-fn serve_one(mut stream: TcpStream, routes: &[Route]) {
+fn serve_one(mut stream: TcpStream, routes: &[Route], requests: &Mutex<Vec<String>>) {
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).unwrap_or(0);
     let req = String::from_utf8_lossy(&buf[..n]);
+    requests.lock().unwrap().push(req.to_ascii_lowercase());
     let path = req
         .lines()
         .next()
@@ -261,6 +286,14 @@ pub fn csr_xhr() -> Vec<Route> {
         status: "200 OK",
     };
     vec![page, api]
+}
+
+pub fn redirect(path: &'static str, to: String) -> Route {
+    Route {
+        headers: vec![("Location", to)],
+        status: "302 Found",
+        ..Route::html(path, "")
+    }
 }
 
 pub fn static_article() -> Route {

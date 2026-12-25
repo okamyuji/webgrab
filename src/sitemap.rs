@@ -2,8 +2,10 @@
 
 use crate::error::{WebgrabError, sanitize_detail};
 use crate::fetch::{self, FetchOptions};
+use crate::origin_headers::OriginHeaders;
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 use url::Url;
 
@@ -33,7 +35,7 @@ pub async fn collect(
     let mut fetched = 0;
     let mut nested_indexes = 0;
     let mut stopped = false;
-    while let Some((url, nested)) = pending.queue.pop_front() {
+    while let Some((url, nested, auth)) = pending.queue.pop_front() {
         if let Some(reason) = budget.stop_reason() {
             warn_skipped(reason, "remaining", pending.remaining() + 1);
             stopped = true;
@@ -41,12 +43,17 @@ pub async fn collect(
         }
         fetched += 1;
         let same_origin = url.origin() == start.origin();
-        match budget.get(&url, base, base.check_robots, same_origin).await {
+        // 別オリジンのsitemapが選んだURLへ認証済みの要求を出さない
+        let auth = auth && same_origin;
+        match budget
+            .get(&url, base, base.check_robots, same_origin, auth)
+            .await
+        {
             // indexの子がまたindexならたどらない（1段だけ）。中身も読まない。
-            Ok(xml) if nested && kind(&xml) == Kind::Index => nested_indexes += 1,
-            Ok(xml) => {
+            Ok((xml, _)) if nested && kind(&xml) == Kind::Index => nested_indexes += 1,
+            Ok((xml, stayed)) => {
                 for child in classify(&xml, list, &relative) {
-                    pending.offer(child, true, fetched);
+                    pending.offer(child, true, auth && stayed, fetched);
                 }
             }
             Err(e) => warn_failed(&url, &e),
@@ -89,19 +96,20 @@ fn warn_skipped(reason: &str, key: &str, n: usize) {
 /// すべて抱えず、警告も1行にまとめるため）。
 #[derive(Default)]
 struct Pending {
-    queue: VecDeque<(Url, bool)>,
+    /// `(url, nested, auth)`、`auth`は起点のオリジンが挙げたURLか
+    queue: VecDeque<(Url, bool, bool)>,
     dropped: usize,
     gzip: usize,
 }
 
 impl Pending {
-    fn offer(&mut self, url: Url, nested: bool, fetched: usize) {
+    fn offer(&mut self, url: Url, nested: bool, auth: bool, fetched: usize) {
         if url.path().to_ascii_lowercase().ends_with(".gz") {
             self.gzip += 1;
         } else if fetched + self.queue.len() >= MAX_SITEMAPS {
             self.dropped += 1;
         } else {
-            self.queue.push_back((url, nested));
+            self.queue.push_back((url, nested, auth));
         }
     }
 
@@ -123,15 +131,15 @@ async fn initial_sitemaps(
 ) {
     let mut declared = false;
     if let Ok(robots_url) = start.join("/robots.txt")
-        && let Ok(text) = budget.get(&robots_url, base, false, true).await
+        && let Ok((text, stayed)) = budget.get(&robots_url, base, false, true, false).await
     {
         for url in robots_sitemaps(&text).filter_map(|s| absolute(s, relative)) {
             declared = true;
-            pending.offer(url, false, 0);
+            pending.offer(url, false, stayed, 0);
         }
     }
     if !declared && let Ok(url) = start.join("/sitemap.xml") {
-        pending.offer(url, false, 0);
+        pending.offer(url, false, true, 0);
     }
 }
 
@@ -176,6 +184,7 @@ impl Budget {
         }
     }
 
+    /// 戻り値の`bool`は、転送の途中で`url`のオリジンを一度も離れなかったか
     /// 残りの期限とバイト数の範囲で`url`を取得し、UTF-8として読む（sitemapの規約はUTF-8）。
     /// `--allow-private`は利用者が起点に与えたものなので、起点と別オリジンの取得には渡さない。
     /// robots.txtやsitemap indexが内部アドレスを指しても、そこへは要求を出さない。
@@ -185,7 +194,13 @@ impl Budget {
         base: &FetchOptions,
         check_robots: bool,
         same_origin: bool,
-    ) -> Result<String, WebgrabError> {
+        auth: bool,
+    ) -> Result<(String, bool), WebgrabError> {
+        let headers = Arc::new(if auth {
+            base.headers.fork()
+        } else {
+            OriginHeaders::parse(url, &[])?
+        });
         let opts = FetchOptions {
             user_agent: base.user_agent.clone(),
             timeout: self.deadline.saturating_duration_since(Instant::now()),
@@ -194,11 +209,13 @@ impl Budget {
             check_robots,
             allow_xml: true,
             redirect_home: self.home.clone(),
+            headers: headers.clone(),
         };
         match fetch::fetch(url.as_str(), &opts).await {
             Ok(f) => {
                 self.bytes_left = self.bytes_left.saturating_sub(f.consumed_bytes);
-                Ok(String::from_utf8_lossy(&f.body).into_owned())
+                let text = String::from_utf8_lossy(&f.body).into_owned();
+                Ok((text, !headers.is_dropped()))
             }
             Err(e) => {
                 self.bytes_left = self.bytes_left.saturating_sub(e.consumed);
@@ -609,15 +626,15 @@ mod tests {
     fn pending_holds_up_to_the_limit_and_counts_the_rest() {
         let u = |p: &str| Url::parse(&format!("https://x.test/{p}")).unwrap();
         let mut pending = Pending::default();
-        pending.offer(u("a.xml.GZ"), false, 0);
+        pending.offer(u("a.xml.GZ"), false, true, 0);
         assert_eq!((pending.remaining(), pending.gzip), (0, 1));
         for i in 0..MAX_SITEMAPS {
-            pending.offer(u(&format!("{i}.xml")), true, 1);
+            pending.offer(u(&format!("{i}.xml")), true, false, 1);
         }
         assert_eq!(pending.queue.len(), MAX_SITEMAPS - 1);
         assert_eq!(pending.dropped, 1);
         assert_eq!(pending.remaining(), MAX_SITEMAPS);
-        assert_eq!(pending.queue.front(), Some(&(u("0.xml"), true)));
+        assert_eq!(pending.queue.front(), Some(&(u("0.xml"), true, false)));
     }
 
     #[test]

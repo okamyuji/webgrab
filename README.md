@@ -47,6 +47,7 @@ webgrab https://example.com --format links        # ページ内リンクを絶�
 webgrab https://example.com --map                 # 同じホストのURL一覧（sitemapと起点ページのリンクから）
 webgrab https://example.com --max-chars 8000      # 量を絞る
 webgrab https://example.com --start-index 8000    # 続きを取る
+webgrab https://example.com/private -H "Authorization: Bearer $TOKEN"  # 認証が必要なページ
 webgrab https://example.com --format json --fence # エージェント用途の推奨（本文分離＋境界明示）
 webgrab https://raw.githubusercontent.com/<owner>/<repo>/main/README.md   # text/plainはそのまま返す
 ```
@@ -58,6 +59,19 @@ webgrabはログイン壁やbot判定画面らしいページを見つけると�
 知らせる場所はstderrの`warn=suspected-block-page marker="<語>"`、`--format json`の`suspected_block_page`、frontmatterの同名キー、本文末尾の`[webgrab:suspected-block-page ...]`です。`--max-chars 0`でも同じです。終了コードは変わりません。判定は`--format`や`--start-index`や`--max-chars`に左右されず、`text/plain`、`--raw`、`--format links`、`--map`では行いません。403や503で返るブロック画面はこれまでどおり終了コード4になります。
 
 `--map`は本文の代わりに、起点と同じホストのURLを1行1件で返します。ホストが同じでもポートが違うURLは含めません（httpとhttpsの既定のポートどうしは同じとみなします）。並び順はsitemapのURLが先、起点ページのリンクが後で、重複とfragmentは除かれます。sitemapの入口はrobots.txtの`Sitemap:`行で、行が無いときは`/sitemap.xml`です。sitemap indexは1段だけたどり、gzipのsitemapは読みません。`Sitemap:`行と`<loc>`は完全なURLだけを読みます（sitemaps.orgの規約）。`<s:loc>`のような名前空間の接頭辞が付いたsitemapも読みます。読まなかった相対URLの件数は`warn=sitemap-skipped reason=relative-url`に出ます。sitemapの取得は20件が上限で、本文の取得は残りの`--timeout`と`--max-bytes`の範囲に収めます。途中で失敗した取得も、展開できた分を`--max-bytes`の残りから引きます。brotliのデータが壊れていたときと、応答が圧縮データの途中で終わったときは、展開できた量を数えきれないので残りをすべて使ったとみなし、以後のsitemapは取得しません。通信が途中で切れたときは、どの圧縮形式でも展開できた分だけを引き、残りのsitemapを読み続けます。打ち切りや取得失敗はstderrの`warn=sitemap-skipped`と`warn=sitemap-failed`に出ますが、その場合も起点ページのリンクで結果を返します。`warn=sitemap-skipped`は理由ごとに1行で、取得しなかったsitemapの数を`remaining=`、取得したsitemapの中で読み飛ばした数（`relative-url`と`nested-index`）を`count=`で示します。URL一覧にも本文と同じ`--max-chars`の上限がかかり、続きは`--start-index`で取ります。続きを取るたびにsitemapを最初から取り直すので、大きなサイトの全件を一度に取るときは`--max-chars`を大きくしてください（`0`はメタ情報だけを返します）。`--render`・`--auto-render`・`--raw`・`--wait-ms`とは併用できません。
+
+### 認証ヘッダーを渡す
+
+`-H, --header 'Name: Value'`で任意のヘッダーを送れます。名前が違えば複数回指定できます。`Authorization`のほか、`X-Api-Key`や`Cookie`にも使えます。
+
+- 送り先は、指定URLとスキーム・ホスト・ポートがすべて一致する要求だけです。robots.txtの取得には付けません。
+- ページ本体が別オリジンへ転送されると、ヘッダーを外してstderrに`warn=header-dropped`を出します。その後は元のオリジンへ戻っても付けません。`http`から`https`への転送も別オリジンです。この場合は転送後のURLを直接指定してください。
+- `--render`では、ページ内の同一オリジンのAPI呼び出しにも付けます。別オリジンのAPI、iframe内の通信、Web Worker、Service Worker、WebSocketの通信には付けません。
+- `--render`で開いたページがスクリプトやフォームで別のページへ移動すると、同一オリジンでもヘッダーを外して`warn=header-dropped`を出します。この場合は移動後のURLを直接指定してください。
+- `--render`はHTTPステータスを判定しません。認証に失敗しても、サーバーが返したエラーページの本文を終了コード0で返すことがあります。
+- `--map`では、起点ページと同一オリジンのsitemapに付けます。
+- 続き取得コマンドでは値を`<REDACTED>`に置き換えます。続きを取るときは元の値に戻してください。別オリジンへ転送されたページの続きには`--header`を載せません。
+- 引数の値は、実行中に同じマシンの`ps`から見えます。値を直接書かずに環境変数で渡すと、シェル履歴には残りません。
 
 デフォルトのmarkdown形式の出力を次に示します。
 

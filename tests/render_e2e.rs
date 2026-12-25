@@ -391,3 +391,377 @@ e2e!(e20_no_gain_keeps_static_url, {
     assert_eq!(v["render_status"], "no-gain", "{out}");
     assert_eq!(v["url"], s.url("/short_push"), "{out}");
 });
+
+const AUTH: &str = "Authorization: Bearer s3cr3t-token";
+const AUTH_SENT: &str = "authorization: bearer s3cr3t-token";
+
+e2e!(e21_header_reaches_page_and_same_origin_xhr_only, {
+    let other = start(vec![Route::html("/pixel", "")]);
+    let mut routes = csr_xhr();
+    routes[0].headers = vec![("Set-Cookie", "sid=page-cookie; Path=/".to_string())];
+    let img = format!("<img src=\"{}\">", other.url("/pixel"));
+    routes[0].body.extend_from_slice(img.as_bytes());
+    let s = start(routes);
+    let (code, out, err) = webgrab(&[
+        &s.url("/csr_xhr"),
+        "--render",
+        "--allow-private",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_XHR), "{out}");
+    let page = &s.requests_to("/csr_xhr")[0];
+    assert!(page.contains(AUTH_SENT), "{page}");
+    // CDPのheadersは全置換なので、Chrome本来のヘッダが残ることも確かめる
+    assert!(page.contains("user-agent: mozilla"), "{page}");
+    assert!(page.contains("accept: text/html"), "{page}");
+    let api = &s.requests_to("/api/data")[0];
+    assert!(api.contains(AUTH_SENT), "{api}");
+    assert!(api.contains("sid=page-cookie"), "{api}");
+    assert!(api.contains("referer: "), "{api}");
+    let pixel = other.requests_to("/pixel");
+    assert_eq!(pixel.len(), 1);
+    assert!(!pixel[0].contains("s3cr3t"), "{pixel:?}");
+    assert!(!s.requests_to("/robots.txt")[0].contains("s3cr3t"));
+    assert!(!err.contains("header-dropped"), "{err}");
+});
+
+e2e!(
+    e22_render_cross_origin_redirect_never_leaks_or_lends_header,
+    {
+        // 転送先のページが元オリジンへ要求を出しても、認証ヘッダを貸さない
+        // 元オリジンのポートはURLフラグメントで転送先へ渡す（サーバの起動順が循環するため）
+        let other = start(vec![Route::html(
+            "/landing",
+            "<p>landing</p><script>fetch('http://127.0.0.1:'+location.hash.slice(1)+'/action',{mode:'no-cors'})</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                redirect("/old", other.url(&format!("/landing#{port}"))),
+                Route::html("/action", ""),
+            ]
+        });
+        for flag in ["--render", "--auto-render"] {
+            let (code, _out, err) = webgrab(&[
+                &s.url("/old"),
+                flag,
+                "--raw",
+                "--allow-private",
+                "--no-robots",
+                "-H",
+                AUTH,
+            ]);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(err.matches("warn=header-dropped").count(), 1, "{err}");
+        }
+        assert!(s.requests_to("/old").iter().all(|r| r.contains(AUTH_SENT)));
+        // --renderで1回、--auto-renderで静的取得とrenderの2回
+        let landed = other.requests_to("/landing");
+        assert_eq!(landed.len(), 3);
+        assert!(landed.iter().all(|r| !r.contains("s3cr3t")), "{landed:?}");
+        let action = s.requests_to("/action");
+        assert_eq!(action.len(), 2);
+        assert!(action.iter().all(|r| !r.contains("s3cr3t")), "{action:?}");
+    }
+);
+
+e2e!(e23_render_same_origin_redirect_keeps_header, {
+    let s = start(vec![redirect("/old", "/static".into()), static_article()]);
+    let (code, out, err) = webgrab(&[
+        &s.url("/old"),
+        "--render",
+        "--allow-private",
+        "--no-robots",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_STATIC), "{out}");
+    assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
+});
+
+e2e!(e24_auto_render_escalation_keeps_header, {
+    let s = start(csr_xhr());
+    let (code, out, err) = webgrab(&[
+        &s.url("/csr_xhr"),
+        "--auto-render",
+        "--allow-private",
+        "--no-robots",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_XHR), "{out}");
+    let page = s.requests_to("/csr_xhr");
+    assert_eq!(page.len(), 2, "静的取得とrenderの2回");
+    assert!(page.iter().all(|r| r.contains(AUTH_SENT)), "{page:?}");
+    assert!(s.requests_to("/api/data")[0].contains(AUTH_SENT));
+});
+
+e2e!(
+    e25_render_header_stays_dropped_when_other_origin_navigates_back,
+    {
+        let other = start(vec![Route::html(
+            "/landing",
+            "<script>location.href='http://127.0.0.1:'+location.hash.slice(1)+'/static'</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                redirect("/old", other.url(&format!("/landing#{port}"))),
+                static_article(),
+            ]
+        });
+        let (code, out, err) = webgrab(&[
+            &s.url("/old"),
+            "--render",
+            "--allow-private",
+            "--no-robots",
+            "-H",
+            AUTH,
+        ]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(SENTINEL_STATIC), "{out}");
+        let back = s.requests_to("/static");
+        assert!(!back.is_empty());
+        assert!(back.iter().all(|r| !r.contains("s3cr3t")), "{back:?}");
+    }
+);
+
+e2e!(
+    e26_render_header_is_not_lent_to_requests_chosen_by_other_origin,
+    {
+        // 別ポートは同一サイトなので、iframeも画像の転送も親と同じFetch interceptionに現れる
+        let other = start(vec![Route::html(
+            "/frame",
+            "<script>fetch('http://127.0.0.1:'+location.hash.slice(1)+'/from-frame',{mode:'no-cors',method:'POST'})</script>",
+        )]);
+        let mut hop = None;
+        let s = start_with(|port| {
+            let hop = hop.insert(start(vec![redirect(
+                "/hop",
+                format!("http://127.0.0.1:{port}/from-hop"),
+            )]));
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><iframe src=\"{}\"></iframe><img src=\"{}\"><script>fetch('/moved')</script>",
+                        other.url(&format!("/frame#{port}")),
+                        hop.url("/hop"),
+                    ),
+                ),
+                Route::html("/from-frame", ""),
+                Route::html("/from-hop", ""),
+                redirect("/moved", "/moved-to".into()),
+                Route::html("/moved-to", ""),
+            ]
+        });
+        let (code, _out, err) = webgrab(&[
+            &s.url("/page"),
+            "--render",
+            "--raw",
+            "--allow-private",
+            "--no-robots",
+            "-H",
+            AUTH,
+        ]);
+        assert_eq!(code, 0, "{err}");
+        assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+        // 同一オリジン内で完結する転送では認証を保つ
+        assert!(s.requests_to("/moved-to")[0].contains(AUTH_SENT));
+        for path in ["/from-frame", "/from-hop"] {
+            let got = s.requests_to(path);
+            assert_eq!(got.len(), 1, "{path}");
+            assert!(!got[0].contains("s3cr3t"), "{path}: {got:?}");
+        }
+    }
+);
+
+e2e!(
+    e27_render_header_is_not_lent_to_navigation_started_by_iframe,
+    {
+        for script in [
+            "top.location.href=u",
+            "var f=document.createElement('form');f.method='post';f.target='_top';f.action=u;document.body.append(f);f.submit()",
+        ] {
+            let other = start(vec![Route::html(
+                "/frame",
+                format!(
+                    "<body><script>var u='http://127.0.0.1:'+location.hash.slice(1)+'/action';{script}</script></body>"
+                ),
+            )]);
+            let s = start_with(|port| {
+                vec![
+                    Route::html(
+                        "/page",
+                        format!(
+                            "<p>page</p><iframe src=\"{}\"></iframe>",
+                            other.url(&format!("/frame#{port}"))
+                        ),
+                    ),
+                    Route::html("/action", "<p>action</p>"),
+                ]
+            });
+            let (code, _out, err) = webgrab(&[
+                &s.url("/page"),
+                "--render",
+                "--raw",
+                "--allow-private",
+                "--no-robots",
+                "-H",
+                AUTH,
+            ]);
+            assert_eq!(code, 0, "{err}");
+            assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+            let action = s.requests_to("/action");
+            assert_eq!(action.len(), 1, "{script}");
+            assert!(!action[0].contains("s3cr3t"), "{script}: {action:?}");
+            assert!(
+                err.contains("warn=header-dropped reason=page-navigation"),
+                "{err}"
+            );
+        }
+    }
+);
+
+/// `page`を認証付きで描画し、終了コード0を確かめる
+fn render_with_auth(url: &str) {
+    let (code, _out, err) = webgrab(&[
+        url,
+        "--render",
+        "--raw",
+        "--allow-private",
+        "--no-robots",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+}
+
+e2e!(
+    e28_render_header_is_not_lent_to_document_planted_by_popup,
+    {
+        // ポップアップはopener.locationで、最上位ページを自分のオリジンのblob文書へ差し替えられる
+        let other = start(vec![Route::html(
+            "/popup",
+            "<script>var u='http://127.0.0.1:'+location.hash.slice(1)+'/action';\
+         opener.location=URL.createObjectURL(new Blob(['<script>fetch(\"'+u+'\",{mode:\"no-cors\"})</scr'+'ipt>'],{type:'text/html'}))</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><script>window.open('{}')</script>",
+                        other.url(&format!("/popup#{port}"))
+                    ),
+                ),
+                Route::html("/action", ""),
+            ]
+        });
+        render_with_auth(&s.url("/page"));
+        assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+        let action = s.requests_to("/action");
+        assert_eq!(action.len(), 1, "差し替えが成立していない");
+        assert!(action.iter().all(|r| !r.contains("s3cr3t")), "{action:?}");
+    }
+);
+
+e2e!(e29_render_header_is_not_lent_to_urls_in_other_origin_css, {
+    let mut other = None;
+    let s = start_with(|port| {
+        let css = other.insert(start(vec![Route {
+            content_type: "text/css",
+            ..Route::html(
+                "/x.css",
+                format!("body{{background:url(http://127.0.0.1:{port}/from-css)}}"),
+            )
+        }]));
+        vec![
+            Route::html(
+                "/page",
+                format!(
+                    "<link rel=stylesheet href=\"{}\"><p>page</p><img src=\"/own.png\">",
+                    css.url("/x.css")
+                ),
+            ),
+            Route::html("/from-css", ""),
+            // Refererを送らないページ自身の要求には付け続ける
+            Route {
+                headers: vec![("Referrer-Policy", "no-referrer".to_string())],
+                ..Route::html("/quiet", "<p>quiet</p><script>fetch('/api')</script>")
+            },
+            Route::html("/own.png", ""),
+            Route::html("/api", ""),
+        ]
+    });
+    render_with_auth(&s.url("/page"));
+    assert!(s.requests_to("/own.png")[0].contains(AUTH_SENT));
+    let got = s.requests_to("/from-css");
+    assert_eq!(got.len(), 1);
+    assert!(!got[0].contains("s3cr3t"), "{got:?}");
+    render_with_auth(&s.url("/quiet"));
+    assert!(s.requests_to("/api")[0].contains(AUTH_SENT));
+});
+
+e2e!(
+    e30_render_authenticated_response_is_not_served_from_cache_to_iframe,
+    {
+        let other = start(vec![Route::html(
+            "/frame",
+            "<script>fetch('http://127.0.0.1:'+location.hash.slice(1)+'/data')</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><script>fetch('/data').then(r=>r.text()).then(()=>{{var f=document.createElement('iframe');f.src='{}';document.body.append(f)}})</script>",
+                        other.url(&format!("/frame#{port}"))
+                    ),
+                ),
+                Route {
+                    headers: vec![
+                        ("Cache-Control", "max-age=600".to_string()),
+                        ("Access-Control-Allow-Origin", "*".to_string()),
+                    ],
+                    ..Route::html("/data", "private")
+                },
+            ]
+        });
+        render_with_auth(&s.url("/page"));
+        let data = s.requests_to("/data");
+        assert_eq!(data.len(), 2, "iframeの要求がキャッシュで満たされている");
+        assert!(data[0].contains(AUTH_SENT));
+        assert!(!data[1].contains("s3cr3t"), "{data:?}");
+    }
+);
+
+e2e!(
+    e31_render_header_is_not_lent_to_document_planted_by_sandboxed_iframe,
+    {
+        let other = start(vec![Route::html(
+            "/frame",
+            "<script>var u='http://127.0.0.1:'+location.hash.slice(1)+'/action';\
+         top.location=URL.createObjectURL(new Blob(['<script>fetch(\"'+u+'\",{mode:\"no-cors\",method:\"POST\"})</scr'+'ipt>'],{type:'text/html'}))</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><iframe sandbox=\"allow-scripts allow-top-navigation\" src=\"{}\"></iframe>",
+                        other.url(&format!("/frame#{port}"))
+                    ),
+                ),
+                Route::html("/action", ""),
+            ]
+        });
+        render_with_auth(&s.url("/page"));
+        assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+        let action = s.requests_to("/action");
+        assert_eq!(action.len(), 1, "差し替えが成立していない");
+        assert!(!action[0].contains("s3cr3t"), "{action:?}");
+    }
+);

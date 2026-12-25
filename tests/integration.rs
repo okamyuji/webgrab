@@ -8,6 +8,8 @@ use std::thread;
 
 mod common;
 
+use common::{redirect, start, start_with, static_article};
+
 /// 最小HTTPサーバ。1リクエストに1レスポンスを返し、指定回数で終了する。
 /// `responder`はパスを受け取り、生のHTTPレスポンス文字列（ヘッダ+ボディ）を返す。
 fn spawn_server<F>(count: usize, responder: F) -> u16
@@ -1247,4 +1249,120 @@ fn plain_and_raw_not_flagged() {
         !stdout.contains("[webgrab:suspected-block-page"),
         "stdout={stdout}"
     );
+}
+
+const AUTH: &str = "Authorization: Bearer s3cr3t-token";
+const AUTH_SENT: &str = "authorization: bearer s3cr3t-token";
+
+#[test]
+fn header_is_sent_to_target_but_not_to_robots_txt() {
+    let s = start(vec![static_article()]);
+    let (code, _out, err) = run_webgrab(&[&s.url("/static"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
+    let robots = s.requests_to("/robots.txt");
+    assert_eq!(robots.len(), 1);
+    assert!(!robots[0].contains("s3cr3t"), "{robots:?}");
+}
+
+#[test]
+fn header_survives_same_origin_redirect() {
+    let s = start(vec![redirect("/old", "/static".into()), static_article()]);
+    let (code, _out, err) = run_webgrab(&[&s.url("/old"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
+    assert!(!err.contains("header-dropped"), "{err}");
+}
+
+#[test]
+fn header_is_dropped_with_warning_on_cross_origin_redirect() {
+    let other = start(vec![static_article()]);
+    let s = start(vec![redirect("/old", other.url("/static"))]);
+    let (code, _out, err) = run_webgrab(&[&s.url("/old"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/old")[0].contains(AUTH_SENT));
+    let landed = other.requests_to("/static");
+    assert_eq!(landed.len(), 1);
+    assert!(!landed[0].contains("s3cr3t"), "{landed:?}");
+    assert!(err.contains("webgrab: warn=header-dropped"), "{err}");
+}
+
+#[test]
+fn header_stays_dropped_when_other_origin_redirects_back() {
+    // 途中の別オリジンが選んだURLへ、認証済みの要求を出させない
+    let mut other = None;
+    let s = start_with(|port| {
+        let hop = other.insert(start(vec![redirect(
+            "/hop",
+            format!("http://127.0.0.1:{port}/static"),
+        )]));
+        vec![redirect("/old", hop.url("/hop")), static_article()]
+    });
+    let (code, _out, err) = run_webgrab(&[&s.url("/old"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/old")[0].contains(AUTH_SENT));
+    let back = s.requests_to("/static");
+    assert_eq!(back.len(), 1);
+    assert!(!back[0].contains("s3cr3t"), "{back:?}");
+}
+
+#[test]
+fn header_value_is_redacted_in_continuation_command() {
+    let s = start(vec![static_article()]);
+    let (code, out, err) = run_webgrab(&[
+        &s.url("/static"),
+        "--allow-private",
+        "--max-chars",
+        "20",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("--header 'Authorization: <REDACTED>'"),
+        "{out}"
+    );
+    assert!(!out.contains("s3cr3t") && !err.contains("s3cr3t"));
+}
+
+#[test]
+fn continuation_command_for_other_origin_has_no_header_to_restore() {
+    // 案内どおり値を戻して実行すると、外したはずの別オリジンへ認証情報が届く
+    let other = start(vec![static_article()]);
+    let s = start(vec![redirect("/old", other.url("/static"))]);
+    let (code, out, err) = run_webgrab(&[
+        &s.url("/old"),
+        "--allow-private",
+        "--max-chars",
+        "20",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("continue: webgrab '{}'", other.url("/static"))),
+        "{out}"
+    );
+    assert!(!out.contains("--header"), "{out}");
+}
+
+#[test]
+fn invalid_headers_exit_2_without_leaking_value() {
+    for bad in [
+        "s3cr3t-token",
+        "Bad Name: s3cr3t-token",
+        "X-Key: s3cr3t\r\nX-Evil: 1",
+        "Authorization:",
+        "Host: s3cr3t.test",
+        "Content-Length: 5",
+        "Proxy-Authorization: s3cr3t",
+    ] {
+        let (code, out, err) = run_webgrab(&["http://127.0.0.1:1/", "-H", bad]);
+        assert_eq!(code, 2, "{bad:?}: {err}");
+        assert!(err.contains("webgrab: error=usage"), "{bad:?}: {err}");
+        assert!(!out.contains("s3cr3t") && !err.contains("s3cr3t"), "{err}");
+    }
+    let (code, _out, err) =
+        run_webgrab(&["http://127.0.0.1:1/", "-H", "X-Key: a", "-H", "x-key: b"]);
+    assert_eq!(code, 2, "{err}");
 }

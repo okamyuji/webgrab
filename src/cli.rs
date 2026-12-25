@@ -82,6 +82,10 @@ pub struct Cli {
     #[arg(long)]
     pub user_agent: Option<String>,
 
+    /// 追加ヘッダー `'Name: Value'`（複数指定可）。指定URLと同一オリジンにだけ送る
+    #[arg(short = 'H', long, value_name = "NAME: VALUE")]
+    pub header: Vec<String>,
+
     /// 取得データの上限バイト数（展開後）
     #[arg(long, default_value_t = 20 * 1024 * 1024)]
     pub max_bytes: u64,
@@ -191,6 +195,14 @@ fn fetch_flags(cli: &Cli) -> Vec<String> {
     }
     if let Some(ua) = &cli.user_agent {
         v.push(format!("--user-agent {}", crate::budget::shell_quote(ua)));
+    }
+    // 出力はLLMやログに渡るため、認証情報になりうる値は再現しない
+    for h in &cli.header {
+        let name = h.split(':').next().unwrap_or_default().trim();
+        v.push(format!(
+            "--header {}",
+            crate::budget::shell_quote(&format!("{name}: <REDACTED>"))
+        ));
     }
     v
 }

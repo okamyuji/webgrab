@@ -21,6 +21,7 @@ webgrab "<URL>" --render --raw         # JS描画の一覧ページ
 webgrab "<URL>" --max-chars 8000       # 量を絞る
 webgrab "<URL>" --start-index 8000     # 続きを取る（末尾の続き取得コマンドに従う）
 webgrab "<URL>" --format links         # リンクを絶対URLで1行ずつ（--rawでページ全体）
+webgrab "<URL>" -H "Authorization: Bearer $TOKEN"  # 認証が必要なページ（値は環境変数で渡す。続き取得コマンドの<REDACTED>は元の指定に戻す）
 webgrab "<URL>" --format json          # 構造化出力（untrusted:trueとuntrusted_note付き。render_statusも含む）
 ```
 

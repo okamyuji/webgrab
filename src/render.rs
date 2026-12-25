@@ -13,6 +13,7 @@ mod intercept;
 mod world;
 
 use crate::error::{ExitCode, Result, WebgrabError};
+use crate::origin_headers::OriginHeaders;
 use crate::renderproxy::{self, HostCache, ProxyState, Resolution};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
@@ -33,6 +34,7 @@ pub struct RenderOptions {
     /// 利用者指定の--max-bytes（メッセージ表示用）。
     pub max_bytes_total: u64,
     pub no_sandbox: bool,
+    pub headers: Arc<OriginHeaders>,
 }
 
 const NAV_WAIT_MAX: Duration = Duration::from_millis(1000);
@@ -168,6 +170,10 @@ async fn render_inner(url_str: &str, opts: &RenderOptions, deadline: Instant) ->
         .args(proxy_args(proxy_addr.port()));
     if opts.no_sandbox {
         builder = builder.no_sandbox();
+    }
+    if !opts.headers.is_empty() {
+        // 認証付きの応答がキャッシュに残ると、同一サイトの別オリジンiframeが読める
+        builder = builder.disable_cache();
     }
     if let Some(p) = &opts.chrome_path {
         builder = builder.chrome_executable(p);

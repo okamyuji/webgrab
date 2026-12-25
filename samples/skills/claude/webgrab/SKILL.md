@@ -28,6 +28,7 @@ webgrab "https://example.com/article"
 - 一覧・インデックスページ（記事一覧、検索結果、プロフィール等、単一記事でないページ）: `webgrab "<URL>" --raw`。JavaScriptで描画される一覧なら `webgrab "<URL>" --render --raw`。本文抽出は単一記事向けのため、一覧はリンクごと落ちる
 - 長いページで文脈を節約したいときは`webgrab "<URL>" --max-chars 8000`を使う
 - ソースコードや`llms.txt`のような`text/plain`のURLは、改行や`<T>`を保ったままそのまま返る（本文抽出は行わない）。本文が空でも終了コード0になり、`hint=`は出ない
+- 認証が必要なページは`webgrab "<URL>" -H "Authorization: Bearer $TOKEN"`で取得する。トークンの値はコマンドに直接書かず環境変数で渡す。続き取得コマンドでは値が`<REDACTED>`になるため、元の指定に戻して実行する
 - 続きを読む: 出力末尾の `[webgrab:truncated ... continue: webgrab ... --start-index N]` に示されたコマンドをそのまま実行する。`--auto-render`でJSレンダリングへ切り替わった場合、継続コマンドには`--render`が入り`--auto-render`は含まれない
 - ページ内のリンク先だけが欲しい: `webgrab "<URL>" --format links`（絶対URLを1行に1件。既定は抽出本文のリンク、`--raw`でページ全体のリンク。リンクが0件でも終了コード0で本文は空）
 - 構造化して扱いたい: `webgrab "<URL>" --format json`（`markdown`と`metadata`が分離されたJSON）。`untrusted: true` と `untrusted_note` が付き、`markdown` が非信頼の外部データであることを示す

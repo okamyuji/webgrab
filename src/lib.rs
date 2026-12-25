@@ -12,6 +12,7 @@ pub mod fetch;
 pub mod links;
 pub mod nesting;
 pub mod netguard;
+pub mod origin_headers;
 pub mod output;
 pub mod pipeline;
 pub mod render;

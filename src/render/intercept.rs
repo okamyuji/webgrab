@@ -7,9 +7,10 @@
 use super::wait::{self, DecodedBudget, InFlight};
 use crate::error::{ExitCode, WebgrabError};
 use crate::netguard;
+use crate::origin_headers::OriginHeaders;
 use crate::renderproxy::{HostCache, Resolution};
 use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams,
+    ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, HeaderEntry,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
     ErrorReason, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
@@ -18,6 +19,7 @@ use chromiumoxide::cdp::browser_protocol::network::{
 use chromiumoxide::cdp::browser_protocol::page::FrameId;
 use chromiumoxide::page::Page;
 use futures::{Stream, StreamExt};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,6 +48,13 @@ pub(super) struct Shared {
     pub(super) cache: Arc<HostCache>,
     pub(super) allow_private: bool,
     pub(super) main_frame: FrameId,
+    pub(super) headers: Arc<OriginHeaders>,
+    /// 要求の`network_id`から、要求を出した文書の`loaderId`を引く表
+    pub(super) loaders: Mutex<HashMap<String, String>>,
+    /// 最初の`goto`の`network_id`、転送の間は変わらず、開いた文書の`loaderId`と一致する
+    pub(super) goto_id: Mutex<Option<String>>,
+    /// 転送の途中で一度でも対象オリジンを離れたサブリソース要求の`network_id`
+    pub(super) left_origin: Mutex<HashSet<String>>,
 }
 
 /// interceptが受け取ったイベントの処理完了を最大500ms待つ（設計§4.2 手順6）。
@@ -127,6 +136,73 @@ pub(super) async fn host_denial(
     }
 }
 
+/// 別オリジンのCSSなどが選んだ要求か、`Referer`が無ければページ自身の要求とみなす
+/// （`Referrer-Policy: no-referrer`を返すサイトのAPI呼び出しに付けるため）
+fn referred_by_other(sh: &Shared, ev: &EventRequestPaused) -> bool {
+    ev.request.headers.inner().as_object().is_some_and(|m| {
+        m.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .filter_map(|(_, v)| Url::parse(v.as_str()?).ok())
+            .any(|r| sh.headers.for_url(&r).is_none())
+    })
+}
+
+/// 最初に開いた文書自身が出した要求か
+/// iframe・ポップアップ・`blob:`で差し替えられた文書は`loaderId`が異なる
+/// `requestWillBeSent`は`requestPaused`と前後しうるため短く待ち、届かなければ付けない
+async fn sent_by_goto_document(sh: &Shared, id: &str) -> bool {
+    let start = Instant::now();
+    loop {
+        if let Some(loader) = lock(&sh.loaders).get(id) {
+            return lock(&sh.goto_id).as_ref() == Some(loader);
+        }
+        if start.elapsed() >= SYNC_WAIT_MAX {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 利用者ヘッダーを足した要求ヘッダー全体を返す。付けない要求では`None`（Chrome任せ）
+/// CDPの`headers`は差分でなく全置換なので、元のヘッダーも載せる
+async fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
+    if sh.headers.is_empty() {
+        return None;
+    }
+    let url = Url::parse(&ev.request.url).ok()?;
+    let id = ev
+        .network_id
+        .as_ref()
+        .map_or_else(String::new, |n| n.inner().to_string());
+    let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
+        // iframeも最上位ページを遷移させられるため、最初のgotoとその転送以外は信用しない
+        if *lock(&sh.goto_id).get_or_insert_with(|| id.clone()) != id {
+            sh.headers.drop_for("page-navigation", &url);
+        }
+        sh.headers.for_main(&url)
+    } else if sh.headers.for_url(&url).is_none() {
+        // 別オリジンが転送先に選んだ要求へ付けないよう、転送の連鎖ごとに離脱を覚える
+        lock(&sh.left_origin).insert(id);
+        None
+    } else if lock(&sh.left_origin).contains(&id)
+        || referred_by_other(sh, ev)
+        || !sent_by_goto_document(sh, &id).await
+    {
+        None
+    } else {
+        sh.headers.for_url(&url)
+    }?;
+    let original = ev.request.headers.inner().as_object()?;
+    let kept = original
+        .iter()
+        .filter(|(k, _)| !user.contains_key(k.as_str()))
+        .filter_map(|(k, v)| Some(HeaderEntry::new(k, v.as_str()?)));
+    let added = user
+        .iter()
+        .filter_map(|(k, v)| Some(HeaderEntry::new(k.as_str(), v.to_str().ok()?)));
+    Some(kept.chain(added).collect())
+}
+
 /// 共有状態を作り、`Fetch.enable`と`Network`購読を済ませて監視・interceptタスクを起動する
 /// （設計§4.2 手順1）。戻り値のハンドルは呼び出し側がabort-on-dropガードで保持する。
 pub(super) async fn install(
@@ -148,6 +224,10 @@ pub(super) async fn install(
         cache,
         allow_private: opts.allow_private,
         main_frame,
+        headers: opts.headers.clone(),
+        loaders: Mutex::new(HashMap::new()),
+        goto_id: Mutex::new(None),
+        left_origin: Mutex::new(HashSet::new()),
     });
 
     page.execute(EnableParams::default())
@@ -199,6 +279,9 @@ where
         loop {
             tokio::select! {
                 Some(ev) = sent.next() => {
+                    if !sh.headers.is_empty() {
+                        lock(&sh.loaders).insert(ev.request_id.inner().clone(), ev.loader_id.inner().clone());
+                    }
                     lock(&sh.inflight).on_request(ev.request_id.inner(), ev.redirect_response.is_some(), Instant::now());
                 }
                 Some(ev) = fin.next() => { lock(&sh.inflight).on_done(ev.request_id.inner(), Instant::now()); }
@@ -279,7 +362,8 @@ async fn handle_paused(
             .request_id(ev.request_id.clone())
             .build()
         {
-            Ok(p) => {
+            Ok(mut p) => {
+                p.headers = headers_with_user(&sh, &ev).await;
                 let _ = page.execute(p).await;
             }
             Err(_) => {

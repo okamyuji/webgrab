@@ -30,6 +30,9 @@ webgrab "https://example.com/long" --max-chars 8000
 
 # ページ内リンクの一覧（絶対URL、1行1件。--rawでページ全体）
 webgrab "https://example.com" --format links
+# 認証が必要なページ（トークンの値は直接書かず環境変数で渡す）
+# 続き取得コマンドでは値が<REDACTED>になるため、元の指定に戻して実行する
+webgrab "https://example.com/private" -H "Authorization: Bearer $TOKEN"
 
 # プログラムで扱うならJSON（untrusted: true と untrusted_note が付き、markdownが非信頼データであることを示す）
 webgrab "https://example.com" --format json

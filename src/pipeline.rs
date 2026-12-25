@@ -4,9 +4,11 @@ use crate::blockpage;
 use crate::cli::{Cli, DEFAULT_WAIT_MS, FormatArg};
 use crate::error::{ExitCode, Result, WebgrabError};
 use crate::fetch::{self, FetchOptions};
+use crate::origin_headers::OriginHeaders;
 use crate::output::{self, Format, Meta, RenderStatus};
 use crate::render::{self, RenderOptions};
 use crate::{budget, cli, convert, decode, extract, links, sitemap, tokens};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SHORT_CONTENT_CHARS: usize = 200;
@@ -247,7 +249,12 @@ fn failure_detail(e: &WebgrabError) -> String {
     )
 }
 
-fn render_options(cli: &Cli, timeout: Duration, max_bytes: u64) -> RenderOptions {
+fn render_options(
+    cli: &Cli,
+    timeout: Duration,
+    max_bytes: u64,
+    headers: &Arc<OriginHeaders>,
+) -> RenderOptions {
     RenderOptions {
         timeout,
         wait_ms: cli.wait_ms.unwrap_or(DEFAULT_WAIT_MS),
@@ -256,6 +263,7 @@ fn render_options(cli: &Cli, timeout: Duration, max_bytes: u64) -> RenderOptions
         max_bytes,
         max_bytes_total: cli.max_bytes,
         no_sandbox: cli.no_sandbox,
+        headers: headers.clone(),
     }
 }
 
@@ -279,7 +287,13 @@ struct Escalation {
     rendered_chars: Option<usize>,
 }
 
-fn fetch_options(cli: &Cli, ua: String, timeout: Duration, check_robots: bool) -> FetchOptions {
+fn fetch_options(
+    cli: &Cli,
+    ua: String,
+    timeout: Duration,
+    check_robots: bool,
+    headers: &Arc<OriginHeaders>,
+) -> FetchOptions {
     FetchOptions {
         user_agent: ua,
         timeout,
@@ -288,6 +302,7 @@ fn fetch_options(cli: &Cli, ua: String, timeout: Duration, check_robots: bool) -
         check_robots,
         allow_xml: false,
         redirect_home: None,
+        headers: headers.clone(),
     }
 }
 
@@ -297,8 +312,9 @@ async fn static_phase(
     ua: String,
     timeout: Duration,
     deadline: Instant,
+    headers: &Arc<OriginHeaders>,
 ) -> Result<Acquired> {
-    let fopts = fetch_options(cli, ua, timeout, !cli.no_robots);
+    let fopts = fetch_options(cli, ua, timeout, !cli.no_robots, headers);
     let fetched = fetch::fetch(&cli.url, &fopts).await?;
     let ct = fetched.content_type.as_deref();
     let plain = fetch::is_plain_text(ct);
@@ -325,14 +341,15 @@ async fn map_phase(
     ua: String,
     timeout: Duration,
     deadline: Instant,
+    headers: &Arc<OriginHeaders>,
 ) -> Result<Acquired> {
     let page_cli = Cli {
         raw: true,
         format: FormatArg::Links,
         ..cli.clone()
     };
-    let acq = static_phase(&page_cli, ua.clone(), timeout, deadline).await?;
-    let fopts = fetch_options(cli, ua, timeout, !cli.no_robots);
+    let acq = static_phase(&page_cli, ua.clone(), timeout, deadline, headers).await?;
+    let fopts = fetch_options(cli, ua, timeout, !cli.no_robots, headers);
     let left = cli.max_bytes.saturating_sub(acq.consumed);
     let mut list = sitemap::UrlList::new(&acq.final_url);
     sitemap::collect(&acq.final_url, &fopts, deadline, left, &mut list).await;
@@ -359,10 +376,11 @@ async fn render_phase(
     ua: String,
     timeout: Duration,
     deadline: Instant,
+    headers: &Arc<OriginHeaders>,
 ) -> Result<Acquired> {
     let left = || deadline.saturating_duration_since(Instant::now());
     if !cli.no_robots {
-        let fopts = fetch_options(cli, ua, timeout, true);
+        let fopts = fetch_options(cli, ua, timeout, true, headers);
         let precheck = tokio::time::timeout(left(), fetch::robots_precheck(&cli.url, &fopts));
         let allowed = precheck.await.map_err(|_| {
             WebgrabError::new(ExitCode::Network, "request timed out")
@@ -374,7 +392,11 @@ async fn render_phase(
         }
     }
     warn_no_sandbox(cli);
-    let r = render::render(&cli.url, &render_options(cli, left(), cli.max_bytes)).await?;
+    let r = render::render(
+        &cli.url,
+        &render_options(cli, left(), cli.max_bytes, headers),
+    )
+    .await?;
     let stage = build_stage_until(cli, r.html, r.final_url.clone(), deadline).await?;
     Ok(Acquired {
         stage,
@@ -406,6 +428,7 @@ async fn escalate(
     elapsed: Duration,
     deadline: Instant,
     reason: &'static str,
+    headers: &Arc<OriginHeaders>,
 ) -> Result<Escalation> {
     let (rt, rb) = match remaining_budget(timeout, elapsed, cli.max_bytes, acq.consumed) {
         Err(skip) => {
@@ -422,7 +445,8 @@ async fn escalate(
         acq.stage.visible
     );
     warn_no_sandbox(cli);
-    let rendered = match render::render(&acq.final_url, &render_options(cli, rt, rb)).await {
+    let rendered = match render::render(&acq.final_url, &render_options(cli, rt, rb, headers)).await
+    {
         Ok(r) => r,
         Err(e) => return escalation_failed(Phase::Render, e),
     };
@@ -504,7 +528,12 @@ fn assemble(cli: &Cli, acq: Acquired, status: RenderStatus, chars: CharCounts) -
         rendered_chars: chars.rendered_chars,
         suspected_block_page: stage.block_word,
     };
-    let extra = cli::extra_flags(cli, status);
+    let mut extra = cli::extra_flags(cli, status);
+    // 別オリジンの続きに`--header`を載せると、値を戻した利用者がそこへ認証情報を送ってしまう
+    let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
+    if origin(&meta.url) != origin(&cli.url) {
+        extra.retain(|f| !f.starts_with("--header "));
+    }
     Ok(output::render(
         output_format(cli),
         &meta,
@@ -524,6 +553,10 @@ fn warn_ignored_flags(cli: &Cli) {
 /// CLIを実行し、最終出力文字列を返す。
 pub async fn run(cli: &Cli) -> Result<String> {
     let start = Instant::now();
+    let url = url::Url::parse(&cli.url).map_err(|e| {
+        WebgrabError::new(ExitCode::Usage, "invalid URL").with_detail(e.to_string())
+    })?;
+    let headers = Arc::new(OriginHeaders::parse(&url, &cli.header)?);
     let ua = cli
         .user_agent
         .clone()
@@ -533,21 +566,21 @@ pub async fn run(cli: &Cli) -> Result<String> {
     warn_ignored_flags(cli);
 
     let (mut acq, mut status, mut chars) = if cli.map {
-        let acq = map_phase(cli, ua, timeout, deadline).await?;
+        let acq = map_phase(cli, ua, timeout, deadline, &headers).await?;
         let chars = CharCounts {
             static_chars: Some(acq.stage.visible),
             rendered_chars: None,
         };
         (acq, RenderStatus::Static, chars)
     } else if cli.render {
-        let acq = render_phase(cli, ua, timeout, deadline).await?;
+        let acq = render_phase(cli, ua, timeout, deadline, &headers).await?;
         let chars = CharCounts {
             static_chars: None,
             rendered_chars: Some(acq.stage.visible),
         };
         (acq, RenderStatus::Rendered, chars)
     } else {
-        let acq = static_phase(cli, ua, timeout, deadline).await?;
+        let acq = static_phase(cli, ua, timeout, deadline, &headers).await?;
         let chars = CharCounts {
             static_chars: Some(acq.stage.visible),
             rendered_chars: None,
@@ -561,7 +594,16 @@ pub async fn run(cli: &Cli) -> Result<String> {
         && acq.stage.route != Route::Plain
         && let Some(reason) = escalation_reason(acq.stage.visible)
     {
-        let e = escalate(cli, &mut acq, timeout, start.elapsed(), deadline, reason).await?;
+        let e = escalate(
+            cli,
+            &mut acq,
+            timeout,
+            start.elapsed(),
+            deadline,
+            reason,
+            &headers,
+        )
+        .await?;
         status = e.status;
         chars.rendered_chars = e.rendered_chars;
     }
