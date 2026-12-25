@@ -13,6 +13,7 @@ mod intercept;
 mod world;
 
 use crate::error::{ExitCode, Result, WebgrabError};
+use crate::origin_headers::OriginHeaders;
 use crate::renderproxy::{self, HostCache, ProxyState, Resolution};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
@@ -33,6 +34,7 @@ pub struct RenderOptions {
     /// 利用者指定の--max-bytes（メッセージ表示用）。
     pub max_bytes_total: u64,
     pub no_sandbox: bool,
+    pub headers: Arc<OriginHeaders>,
 }
 
 const NAV_WAIT_MAX: Duration = Duration::from_millis(1000);

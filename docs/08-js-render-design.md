@@ -27,7 +27,7 @@ Round 3所見の検証として2回目のprobeで次を実測した。(7) メイ
 ## 2. スコープ
 
 - 対象: (a) F1のエラーマッピング修正、(b) F2の待機戦略改善、(c) opt-inの自動エスカレーション`--auto-render`、(d) 実Chromeを使うE2Eテストと、それを回すCI（GitHub Actions）、(e) エージェント向けSKILL文書の更新
-- 対象外: 既定挙動で常にChromeを起動すること（04-design.md §3の「静的既定」を維持）、`--render`明示時のChrome未検出における静的取得へのフォールバック（04-design.md §3の不採用決定を維持。`--auto-render`時の扱いは§4.3で別途定義し、04 §3にその例外を明記する）、中央リポジトリ`okamyuji/reusable-workflows`へのrust用workflow追加、ブラウザ指紋の偽装、Cookie/ログイン状態の利用、OOPIF/Service Workerの子セッションへの`Fetch`/`Network`付与
+- 対象外: 既定挙動で常にChromeを起動すること（04-design.md §3の「静的既定」を維持）、`--render`明示時のChrome未検出における静的取得へのフォールバック（04-design.md §3の不採用決定を維持。`--auto-render`時の扱いは§4.3で別途定義し、04 §3にその例外を明記する）、中央リポジトリ`okamyuji/reusable-workflows`へのrust用workflow追加、ブラウザ指紋の偽装、ログイン操作とブラウザに保存されたCookieの利用（`--header`での明示指定は04-design.md §3.2で対象）、OOPIF/Service Workerの子セッションへの`Fetch`/`Network`付与
 
 ## 3. 決定表（MECE、全行確定済み）
 
@@ -298,7 +298,7 @@ jobs:
 
 ## 10. やらないこと（再掲）
 
-既定でのChrome起動、`--render`明示時の暗黙静的フォールバック、中央reusable-workflowsの変更、ブラウザ指紋偽装、Cookie/ログイン、スクロールやクリック等のページ操作、OOPIF/Service Workerの子セッションへの`Fetch`/`Network`付与（次版候補）。
+既定でのChrome起動、`--render`明示時の暗黙静的フォールバック、中央reusable-workflowsの変更、ブラウザ指紋偽装、ログイン操作とブラウザに保存されたCookieの利用（`--header`での明示指定は対象）、スクロールやクリック等のページ操作、OOPIF/Service Workerの子セッションへの`Fetch`/`Network`付与（次版候補）。
 
 ## 変更履歴
 

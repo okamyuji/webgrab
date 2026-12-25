@@ -8,6 +8,7 @@ pub mod error;
 pub mod extract;
 pub mod fetch;
 pub mod netguard;
+pub mod origin_headers;
 pub mod output;
 pub mod pipeline;
 pub mod render;

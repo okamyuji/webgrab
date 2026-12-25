@@ -2,8 +2,9 @@
 //! IPピン留め・手動リダイレクト追従・netguard/robotsの結線を担う。
 
 use crate::error::{ExitCode, Result, WebgrabError};
-use crate::{netguard, robots::Robots};
+use crate::{netguard, origin_headers::OriginHeaders, robots::Robots};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
@@ -32,6 +33,7 @@ pub struct FetchOptions {
     pub max_bytes: u64,
     pub allow_private: bool,
     pub check_robots: bool,
+    pub headers: Arc<OriginHeaders>,
 }
 
 /// ホスト名を解決し、netguardを通した検証済みSocketAddrを返す。
@@ -218,7 +220,11 @@ pub async fn fetch(url_str: &str, opts: &FetchOptions) -> Result<Fetched> {
                     .with_detail(e.to_string())
             })?;
 
-        let resp = client.get(current.as_str()).send().await.map_err(|e| {
+        let mut req = client.get(current.as_str());
+        if let Some(h) = opts.headers.for_main(&current) {
+            req = req.headers(h.clone());
+        }
+        let resp = req.send().await.map_err(|e| {
             WebgrabError::new(ExitCode::Network, "request failed").with_detail(e.to_string())
         })?;
 

@@ -7,9 +7,10 @@
 use super::wait::{self, DecodedBudget, InFlight};
 use crate::error::{ExitCode, WebgrabError};
 use crate::netguard;
+use crate::origin_headers::OriginHeaders;
 use crate::renderproxy::{HostCache, Resolution};
 use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams,
+    ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, HeaderEntry,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
     ErrorReason, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
@@ -46,6 +47,10 @@ pub(super) struct Shared {
     pub(super) cache: Arc<HostCache>,
     pub(super) allow_private: bool,
     pub(super) main_frame: FrameId,
+    pub(super) headers: Arc<OriginHeaders>,
+    /// 表示中のページが`headers`の対象オリジンか。別オリジンのページが対象オリジンへ
+    /// 出す要求に認証情報を貸さないために見る
+    pub(super) main_trusted: AtomicBool,
 }
 
 /// interceptが受け取ったイベントの処理完了を最大500ms待つ（設計§4.2 手順6）。
@@ -127,6 +132,30 @@ pub(super) async fn host_denial(
     }
 }
 
+/// 利用者ヘッダーを足した要求ヘッダー全体を返す。付けない要求では`None`（Chrome任せ）
+/// CDPの`headers`は差分でなく全置換なので、元のヘッダーも載せる
+fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
+    let url = Url::parse(&ev.request.url).ok()?;
+    let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
+        let h = sh.headers.for_main(&url);
+        sh.main_trusted.store(h.is_some(), Ordering::SeqCst);
+        h
+    } else if sh.main_trusted.load(Ordering::SeqCst) {
+        sh.headers.for_url(&url)
+    } else {
+        None
+    }?;
+    let original = ev.request.headers.inner().as_object()?;
+    let kept = original
+        .iter()
+        .filter(|(k, _)| !user.contains_key(k.as_str()))
+        .filter_map(|(k, v)| Some(HeaderEntry::new(k, v.as_str()?)));
+    let added = user
+        .iter()
+        .filter_map(|(k, v)| Some(HeaderEntry::new(k.as_str(), v.to_str().ok()?)));
+    Some(kept.chain(added).collect())
+}
+
 /// 共有状態を作り、`Fetch.enable`と`Network`購読を済ませて監視・interceptタスクを起動する
 /// （設計§4.2 手順1）。戻り値のハンドルは呼び出し側がabort-on-dropガードで保持する。
 pub(super) async fn install(
@@ -148,6 +177,8 @@ pub(super) async fn install(
         cache,
         allow_private: opts.allow_private,
         main_frame,
+        headers: opts.headers.clone(),
+        main_trusted: AtomicBool::new(false),
     });
 
     page.execute(EnableParams::default())
@@ -279,7 +310,8 @@ async fn handle_paused(
             .request_id(ev.request_id.clone())
             .build()
         {
-            Ok(p) => {
+            Ok(mut p) => {
+                p.headers = headers_with_user(&sh, &ev);
                 let _ = page.execute(p).await;
             }
             Err(_) => {

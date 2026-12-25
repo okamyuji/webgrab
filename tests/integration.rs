@@ -1,6 +1,9 @@
 //! 統合テスト（設計§8）。ローカルTcpListenerでHTTPを模し、CLIバイナリを起動して
 //! 終了コード・stdout/stderr分離・出力形式を検証する。
 
+mod common;
+
+use common::{redirect, start, static_article};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -292,4 +295,80 @@ fn no_sandbox_warning_only_when_chrome_launches() {
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(!stderr.contains("warn=no-sandbox"), "{stderr}");
     assert!(!stderr.contains("info=auto-render"), "{stderr}");
+}
+
+const AUTH: &str = "Authorization: Bearer s3cr3t-token";
+const AUTH_SENT: &str = "authorization: bearer s3cr3t-token";
+
+#[test]
+fn header_is_sent_to_target_but_not_to_robots_txt() {
+    let s = start(vec![static_article()]);
+    let (code, _out, err) = run_webgrab(&[&s.url("/static"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
+    let robots = s.requests_to("/robots.txt");
+    assert_eq!(robots.len(), 1);
+    assert!(!robots[0].contains("s3cr3t"), "{robots:?}");
+}
+
+#[test]
+fn header_survives_same_origin_redirect() {
+    let s = start(vec![redirect("/old", "/static".into()), static_article()]);
+    let (code, _out, err) = run_webgrab(&[&s.url("/old"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
+    assert!(!err.contains("header-dropped"), "{err}");
+}
+
+#[test]
+fn header_is_dropped_with_warning_on_cross_origin_redirect() {
+    let other = start(vec![static_article()]);
+    let s = start(vec![redirect("/old", other.url("/static"))]);
+    let (code, _out, err) = run_webgrab(&[&s.url("/old"), "--allow-private", "-H", AUTH]);
+    assert_eq!(code, 0, "{err}");
+    assert!(s.requests_to("/old")[0].contains(AUTH_SENT));
+    let landed = other.requests_to("/static");
+    assert_eq!(landed.len(), 1);
+    assert!(!landed[0].contains("s3cr3t"), "{landed:?}");
+    assert!(err.contains("webgrab: warn=header-dropped"), "{err}");
+}
+
+#[test]
+fn header_value_is_redacted_in_continuation_command() {
+    let s = start(vec![static_article()]);
+    let (code, out, err) = run_webgrab(&[
+        &s.url("/static"),
+        "--allow-private",
+        "--max-chars",
+        "20",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("--header 'Authorization: <REDACTED>'"),
+        "{out}"
+    );
+    assert!(!out.contains("s3cr3t") && !err.contains("s3cr3t"));
+}
+
+#[test]
+fn invalid_headers_exit_2_without_leaking_value() {
+    for bad in [
+        "s3cr3t-token",
+        "Bad Name: s3cr3t-token",
+        "X-Key: s3cr3t\r\nX-Evil: 1",
+        "Authorization:",
+        "Host: s3cr3t.test",
+        "Content-Length: 5",
+        "Proxy-Authorization: s3cr3t",
+    ] {
+        let (code, out, err) = run_webgrab(&["http://127.0.0.1:1/", "-H", bad]);
+        assert_eq!(code, 2, "{bad:?}: {err}");
+        assert!(err.contains("webgrab: error=usage"), "{bad:?}: {err}");
+        assert!(!out.contains("s3cr3t") && !err.contains("s3cr3t"), "{err}");
+    }
+    let (code, _out, err) =
+        run_webgrab(&["http://127.0.0.1:1/", "-H", "X-Key: a", "-H", "x-key: b"]);
+    assert_eq!(code, 2, "{err}");
 }

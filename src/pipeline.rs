@@ -3,9 +3,11 @@
 use crate::cli::{Cli, DEFAULT_WAIT_MS, FormatArg};
 use crate::error::{ExitCode, Result, WebgrabError};
 use crate::fetch::{self, FetchOptions};
+use crate::origin_headers::OriginHeaders;
 use crate::output::{self, Format, Meta, RenderStatus};
 use crate::render::{self, RenderOptions};
 use crate::{budget, cli, convert, decode, extract, tokens};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SHORT_CONTENT_CHARS: usize = 200;
@@ -142,7 +144,12 @@ fn failure_detail(e: &WebgrabError) -> String {
     )
 }
 
-fn render_options(cli: &Cli, timeout: Duration, max_bytes: u64) -> RenderOptions {
+fn render_options(
+    cli: &Cli,
+    timeout: Duration,
+    max_bytes: u64,
+    headers: &Arc<OriginHeaders>,
+) -> RenderOptions {
     RenderOptions {
         timeout,
         wait_ms: cli.wait_ms.unwrap_or(DEFAULT_WAIT_MS),
@@ -151,12 +158,17 @@ fn render_options(cli: &Cli, timeout: Duration, max_bytes: u64) -> RenderOptions
         max_bytes,
         max_bytes_total: cli.max_bytes,
         no_sandbox: cli.no_sandbox,
+        headers: headers.clone(),
     }
 }
 
 /// CLIを実行し、最終出力文字列を返す。
 pub async fn run(cli: &Cli) -> Result<String> {
     let start = Instant::now();
+    let url = url::Url::parse(&cli.url).map_err(|e| {
+        WebgrabError::new(ExitCode::Usage, "invalid URL").with_detail(e.to_string())
+    })?;
+    let headers = Arc::new(OriginHeaders::parse(&url, &cli.header)?);
     let ua = cli
         .user_agent
         .clone()
@@ -178,6 +190,7 @@ pub async fn run(cli: &Cli) -> Result<String> {
                 max_bytes: cli.max_bytes,
                 allow_private: cli.allow_private,
                 check_robots: true,
+                headers: headers.clone(),
             };
             if !fetch::robots_precheck(&cli.url, &fopts).await? {
                 return Err(WebgrabError::new(ExitCode::Robots, "blocked by robots.txt")
@@ -185,7 +198,11 @@ pub async fn run(cli: &Cli) -> Result<String> {
             }
         }
         warn_no_sandbox(cli);
-        let dom = render::render(&cli.url, &render_options(cli, timeout, cli.max_bytes)).await?;
+        let dom = render::render(
+            &cli.url,
+            &render_options(cli, timeout, cli.max_bytes, &headers),
+        )
+        .await?;
         status = RenderStatus::Rendered;
         (dom, cli.url.clone(), 0u64)
     } else {
@@ -195,6 +212,7 @@ pub async fn run(cli: &Cli) -> Result<String> {
             max_bytes: cli.max_bytes,
             allow_private: cli.allow_private,
             check_robots: !cli.no_robots,
+            headers: headers.clone(),
         };
         let fetched = fetch::fetch(&cli.url, &fopts).await?;
         let (text, enc, had_errors) =
@@ -228,7 +246,7 @@ pub async fn run(cli: &Cli) -> Result<String> {
                     stage.visible
                 );
                 warn_no_sandbox(cli);
-                match render::render(&final_url, &render_options(cli, rt, rb)).await {
+                match render::render(&final_url, &render_options(cli, rt, rb, &headers)).await {
                     Ok(dom) => match build_stage(cli, &dom, &final_url) {
                         Ok(rs) => {
                             rendered_chars = Some(rs.visible);

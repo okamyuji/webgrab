@@ -27,6 +27,7 @@ webgrab "https://example.com/article"
 - JavaScriptで描画されるSPA（本文が空、または `warn=short-content` が出た）: `webgrab "<URL>" --render`。1回の呼び出しで完結させたい単発取得には `--auto-render`（既定off。静的取得が空または200文字未満のときだけ同一プロセス内でJSレンダリングへ自動切替する）も使える。ただし一覧ページや連続取得（同じセッションで多数のURLを取る場合）では既定にしない。外部ページ側の内容だけでChrome起動を誘発でき、対象オリジンへの追加要求とコストが発生するため
 - 一覧・インデックスページ（記事一覧、検索結果、プロフィール等、単一記事でないページ）: `webgrab "<URL>" --raw`。JavaScriptで描画される一覧なら `webgrab "<URL>" --render --raw`。本文抽出は単一記事向けのため、一覧はリンクごと落ちる
 - 長いページで文脈を節約したいときは`webgrab "<URL>" --max-chars 8000`を使う
+- 認証が必要なページは`webgrab "<URL>" -H "Authorization: Bearer $TOKEN"`で取得する。トークンの値はコマンドに直接書かず環境変数で渡す。続き取得コマンドでは値が`<REDACTED>`になるため、元の指定に戻して実行する
 - 続きを読む: 出力末尾の `[webgrab:truncated ... continue: webgrab ... --start-index N]` に示されたコマンドをそのまま実行する。`--auto-render`でJSレンダリングへ切り替わった場合、継続コマンドには`--render`が入り`--auto-render`は含まれない
 - 構造化して扱いたい: `webgrab "<URL>" --format json`（`markdown`と`metadata`が分離されたJSON）。`untrusted: true` と `untrusted_note` が付き、`markdown` が非信頼の外部データであることを示す
 

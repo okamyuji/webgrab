@@ -61,6 +61,18 @@ reqwestの自動リダイレクトは無効化（`redirect::Policy::none()`）�
 
 `--timeout`超過時は終了コード7でレンダリングを強制中断する。終了コード8の詳細行は静的経路・render経路とも`host=<host> resolved=<ip> range=<range>`の書式にそろえる。名前解決に失敗した場合は`resolved=unresolved`、2秒の解決上限を超えた場合は`resolved=timeout`とし、いずれも`range=`を省く。
 
+## 3.2 利用者ヘッダー（--header）の送信範囲
+
+認証情報を運ぶため、指定URLとオリジン（スキーム・ホスト・ポート）が一致する要求にだけ付ける。判定はsrc/origin_headers.rsに集約し、静的経路とrender経路が共有する。
+
+- 静的経路は手動リダイレクトの各ホップで判定する。robots.txtの取得には付けない
+- render経路はFetch interceptionの`continueRequest`で付ける。CDPの`headers`は全置換なので、Chromeが組んだヘッダーに利用者ヘッダーを足して渡す（同名は利用者の値が優先）。全オリジンに送る`Network.setExtraHTTPHeaders`は使わない
+- render経路のサブリソースには、表示中のページも対象オリジンにあるときだけ付ける。別オリジンへ転送された先のページが、対象オリジンへ認証済みの要求を出せないようにするためである
+- `--auto-render`は静的経路の`final_url`を描画するが、判定の基準は利用者が指定したURLのままとする
+- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=cross-origin origin=<origin>`を1回だけ出す
+- 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する
+- OOPIF・Service Worker・WebSocketの通信はFetch interceptionに現れないため、付かない
+
 ## 4. アーキテクチャ
 
 パイプライン構成で、各ステージは独立にテスト可能なモジュールとする。
@@ -102,6 +114,7 @@ src/
 ├── extract.rs
 ├── convert.rs
 ├── budget.rs
+├── origin_headers.rs # --headerの検証と送信範囲の判定（§3.2）
 └── output.rs
 ```
 
@@ -128,6 +141,7 @@ webgrab <URL> [OPTIONS]
 | --no-tokens | フラグ | off | Tokensヘッダの計測・出力を省略 |
 | --fence | フラグ | off | 本文を非信頼コンテンツフェンス`[webgrab:untrusted-content ...]`〜`[webgrab:untrusted-content-end]`で囲む（プロンプトインジェクション緩和）。jsonは本文がフィールド分離済みのため対象外 |
 | --user-agent | String | `webgrab/<version> (+https://github.com/okamyuji/webgrab)` | UA上書き |
+| -H, --header | String（複数指定可） | なし | `Name: Value`形式の追加ヘッダー。指定URLと同一オリジンの要求にだけ送る（§3.2）。形式不正・空の値・同名の重複・接続制御用ヘッダー（`Host`、`Content-Length`、`Accept-Encoding`、`Proxy-*`等）は終了コード2。エラー文に値を出さない |
 | --max-bytes | u64 | 20971520 (20MiB) | 取得データの上限。静的経路は圧縮転送の展開後バイト数に対しストリーミング読みで適用し超過時点で中断（終了コード4）。--render経路は`Network.dataReceived.data_length`（展開後）の合計を主判定とし、`page.content()`直前のDOM長評価（JSでネットワークを経ずに膨らませたDOM対策）を加えて、超過時点で終了コード4とする。SSRFプロキシ（第二層）のワイヤバイト計上は同じ上限で第二の保険として残す（`--auto-render`時は`reason=max-bytes`で静的結果へ復帰） |
 | -o, --output | パス | なし（stdout） | ファイル出力。書き込み失敗は終了コード1 |
 
@@ -167,7 +181,7 @@ Markdown Content:
 <本文Markdown>
 ```
 
-切り詰めが発生した場合は末尾に次の1行を付ける。継続コマンドの生成規則は次のとおり。(1) --start-index以外の非デフォルトフラグをすべて再現する（--renderや--formatが欠けると続きのオフセット基準が変わるため）。例外: `render_status`が`rendered`なら`--auto-render`を`--render`に置換し、それ以外（`static`/`no-gain`/`failed`/`skipped`）なら`--auto-render`とrender系フラグ（`--wait-ms`、`--no-sandbox`、`--chrome-path`）を省略して静的経路を再現する（`--render`と`--auto-render`の同時指定では`--render`を1回だけ出す）。(2) --start-indexは再現ではなく新オフセットに置換する。(3) -o/--outputは再現対象から除外する（同一パス上書きによる部分結果の喪失を防ぐため、継続はstdoutに出す）。(4) `rendered`のときは置換後の`--render`と同じ環境設定で再現できるよう`--chrome-path`と`--no-sandbox`も再現する。値付きフラグ（`--user-agent`、`--chrome-path`）はURLと同じ`shell_quote`で囲む。
+切り詰めが発生した場合は末尾に次の1行を付ける。継続コマンドの生成規則は次のとおり。(1) --start-index以外の非デフォルトフラグをすべて再現する（--renderや--formatが欠けると続きのオフセット基準が変わるため）。例外: `render_status`が`rendered`なら`--auto-render`を`--render`に置換し、それ以外（`static`/`no-gain`/`failed`/`skipped`）なら`--auto-render`とrender系フラグ（`--wait-ms`、`--no-sandbox`、`--chrome-path`）を省略して静的経路を再現する（`--render`と`--auto-render`の同時指定では`--render`を1回だけ出す）。(2) --start-indexは再現ではなく新オフセットに置換する。(3) -o/--outputは再現対象から除外する（同一パス上書きによる部分結果の喪失を防ぐため、継続はstdoutに出す）。(4) `rendered`のときは置換後の`--render`と同じ環境設定で再現できるよう`--chrome-path`と`--no-sandbox`も再現する。値付きフラグ（`--user-agent`、`--chrome-path`）はURLと同じ`shell_quote`で囲む。(5) `--header`は値を`<REDACTED>`に置き換えて再現する（§3.2）。
 
 ```text
 [webgrab:truncated chars 0-24000 of 83000 — continue: webgrab <URL> --render --start-index 24000]
@@ -247,3 +261,4 @@ webgrabが出力する本文は非信頼データである。取得ページ内�
 | 1.2 | 2026-07-17 | レビューRound 2反映。§3.1新設（DNSリバインディング対策のIPピン留め、リダイレクト手動追従、IPv4-mapped正規化と`::1`/`::`拒否、render経路のCDP Fetch interceptionによるサブリソース遮断）、robots取得のnetguard通過・512KiB上限・UA製品トークン照合・ワイルドカード対応、継続コマンドの--start-index置換と-o除外、終端フッタと--max-chars=0の全形式定義、--no-tokensでもchars/total保持、終了コード表にerror=トークン列追加 |
 | 1.2 seal | 2026-07-17 | Round 3収束確認。決定表のchromiumoxide feature指定をsmoke test観測に合わせ訂正（tokio-runtime feature指定は誤りで削除）、render経路の--max-bytes超過を終了コード4に一意化。これらは検証済み事実への文言整合のみで新規挙動なし。設計をv1.2でseal |
 | 1.3 | 2026-08-27 | 08-js-render-design.mdの実装を反映。§3決定表に`--auto-render`と暗黙フォールバック不採用の例外を追記、§3.1第一層の範囲をページセッション内に訂正し第二層に`dataReceived`層の役割分担を追記、§4のrender/robots/pipeline説明とモジュールツリーに`render/wait.rs`を追加、§5フラグ表に`--auto-render`・`--wait-ms`（意味を追加待機から上限へ変更）・`--no-sandbox`を追加し`--max-bytes`のrender経路を`dataReceived`合計+DOM長評価へ訂正、機械可読行の種別に`info=`を追加し「先頭行」を定義、終了コード6の先頭行書式を`hint=`付きへ変更、short-content・本文抽出0文字の提案規則をフラグ基準から`render_status`基準へ変更、§6にjson/frontmatterの`render_status`・`static_chars`・`rendered_chars`と`[webgrab:render-status ...]`行、継続コマンド規則に`--auto-render`の置換・省略規則と`--no-sandbox`再現・`shell_quote`を追加、§7に`--auto-render`失敗時の挙動と終了コード8詳細行の書式統一を追加、§8をE2E戦略とカバレッジ80%・render.rs除外解除へ更新、§9完了条件を更新 |
+| 1.4 | 2026-12-25 | `-H, --header`を追加。§3.2新設（同一オリジン限定の送信範囲、値の秘匿）、§5フラグ表、§6継続コマンド規則(5) |

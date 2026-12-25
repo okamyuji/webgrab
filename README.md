@@ -44,10 +44,22 @@ webgrab https://spa.example.com --auto-render     # 本文が空か200文字未�
 webgrab https://example.com --format json         # プログラム連携用
 webgrab https://example.com --max-chars 8000      # 量を絞る
 webgrab https://example.com --start-index 8000    # 続きを取る
+webgrab https://example.com/private -H "Authorization: Bearer $TOKEN"  # 認証が必要なページ
 webgrab https://example.com --format json --fence # エージェント用途の推奨（本文分離＋境界明示）
 ```
 
 `--auto-render`は既定off。静的取得の本文が空または200文字未満のとき、同一プロセス内でJSレンダリングへ切り替えます。切替・失敗・skipはstderrと`--format json`の`render_status`（`static`/`rendered`/`failed`/`no-gain`/`skipped`）で分かります。`--wait-ms`（既定5000、`--render`/`--auto-render`時のみ有効）はrender取得の上限ミリ秒です。ネットワーク静止・DOM安定・可視テキスト200文字以上を満たせば上限前に終了します。
+
+### 認証ヘッダーを渡す
+
+`-H, --header 'Name: Value'`で任意のヘッダーを送れます。名前が違えば複数回指定できます。`Authorization`のほか、`X-Api-Key`や`Cookie`にも使えます。
+
+- 送り先は、指定URLとスキーム・ホスト・ポートがすべて一致する要求だけです。robots.txtの取得には付けません。
+- ページ本体が別オリジンへ転送されると、ヘッダーを外してstderrに`warn=header-dropped`を出します。`http`から`https`への転送も別オリジンです。この場合は転送後のURLを直接指定してください。
+- `--render`では、ページ内の同一オリジンのAPI呼び出しにも付けます。別オリジンのAPI、別プロセスで動くiframe、Service Worker、WebSocketの通信には付けません。
+- `--render`はHTTPステータスを判定しません。認証に失敗しても、サーバーが返したエラーページの本文を終了コード0で返すことがあります。
+- 続き取得コマンドでは値を`<REDACTED>`に置き換えます。続きを取るときは元の値に戻してください。
+- 引数の値は、実行中に同じマシンの`ps`から見えます。値を直接書かずに環境変数で渡すと、シェル履歴には残りません。
 
 デフォルトのmarkdown形式の出力を次に示します。
 

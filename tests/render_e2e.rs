@@ -304,3 +304,110 @@ e2e!(e16_no_sandbox_warns_when_chrome_launches, {
         "{err}"
     );
 });
+
+const AUTH: &str = "Authorization: Bearer s3cr3t-token";
+const AUTH_SENT: &str = "authorization: bearer s3cr3t-token";
+
+e2e!(e17_header_reaches_page_and_same_origin_xhr_only, {
+    let other = start(vec![Route::html("/pixel", "")]);
+    let mut routes = csr_xhr();
+    routes[0].headers = vec![("Set-Cookie", "sid=page-cookie; Path=/".to_string())];
+    let img = format!("<img src=\"{}\">", other.url("/pixel"));
+    routes[0].body.extend_from_slice(img.as_bytes());
+    let s = start(routes);
+    let (code, out, err) = webgrab(&[
+        &s.url("/csr_xhr"),
+        "--render",
+        "--allow-private",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_XHR), "{out}");
+    let page = &s.requests_to("/csr_xhr")[0];
+    assert!(page.contains(AUTH_SENT), "{page}");
+    // CDPのheadersは全置換なので、Chrome本来のヘッダが残ることも確かめる
+    assert!(page.contains("user-agent: mozilla"), "{page}");
+    assert!(page.contains("accept: text/html"), "{page}");
+    let api = &s.requests_to("/api/data")[0];
+    assert!(api.contains(AUTH_SENT), "{api}");
+    assert!(api.contains("sid=page-cookie"), "{api}");
+    assert!(api.contains("referer: "), "{api}");
+    let pixel = other.requests_to("/pixel");
+    assert_eq!(pixel.len(), 1);
+    assert!(!pixel[0].contains("s3cr3t"), "{pixel:?}");
+    assert!(!s.requests_to("/robots.txt")[0].contains("s3cr3t"));
+    assert!(!err.contains("header-dropped"), "{err}");
+});
+
+e2e!(
+    e18_render_cross_origin_redirect_never_leaks_or_lends_header,
+    {
+        // 転送先のページが元オリジンへ要求を出しても、認証ヘッダを貸さない
+        // 元オリジンのポートはURLフラグメントで転送先へ渡す（サーバの起動順が循環するため）
+        let other = start(vec![Route::html(
+            "/landing",
+            "<p>landing</p><script>fetch('http://127.0.0.1:'+location.hash.slice(1)+'/action',{mode:'no-cors'})</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                redirect("/old", other.url(&format!("/landing#{port}"))),
+                Route::html("/action", ""),
+            ]
+        });
+        for flag in ["--render", "--auto-render"] {
+            let (code, _out, err) = webgrab(&[
+                &s.url("/old"),
+                flag,
+                "--raw",
+                "--allow-private",
+                "--no-robots",
+                "-H",
+                AUTH,
+            ]);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(err.matches("warn=header-dropped").count(), 1, "{err}");
+        }
+        assert!(s.requests_to("/old").iter().all(|r| r.contains(AUTH_SENT)));
+        // --renderで1回、--auto-renderで静的取得とrenderの2回
+        let landed = other.requests_to("/landing");
+        assert_eq!(landed.len(), 3);
+        assert!(landed.iter().all(|r| !r.contains("s3cr3t")), "{landed:?}");
+        let action = s.requests_to("/action");
+        assert_eq!(action.len(), 2);
+        assert!(action.iter().all(|r| !r.contains("s3cr3t")), "{action:?}");
+    }
+);
+
+e2e!(e19_render_same_origin_redirect_keeps_header, {
+    let s = start(vec![redirect("/old", "/static".into()), static_article()]);
+    let (code, out, err) = webgrab(&[
+        &s.url("/old"),
+        "--render",
+        "--allow-private",
+        "--no-robots",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_STATIC), "{out}");
+    assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
+});
+
+e2e!(e20_auto_render_escalation_keeps_header, {
+    let s = start(csr_xhr());
+    let (code, out, err) = webgrab(&[
+        &s.url("/csr_xhr"),
+        "--auto-render",
+        "--allow-private",
+        "--no-robots",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_XHR), "{out}");
+    let page = s.requests_to("/csr_xhr");
+    assert_eq!(page.len(), 2, "静的取得とrenderの2回");
+    assert!(page.iter().all(|r| r.contains(AUTH_SENT)), "{page:?}");
+    assert!(s.requests_to("/api/data")[0].contains(AUTH_SENT));
+});
