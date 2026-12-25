@@ -71,7 +71,10 @@ reqwestの自動リダイレクトは無効化（`redirect::Policy::none()`）�
 - render経路でページ本体の要求に付けるのは、最初に開いたURLとそのHTTPリダイレクトだけとする。スクリプト・フォーム・`meta refresh`による遷移では、同一オリジン宛てでも以後の送信をやめる。iframeも`top.location`や`target=_top`で最上位ページを遷移させられ、要求からは誰が始めた遷移か区別できないためである
 - iframe内の要求には、対象オリジンのiframeであっても付けない。同一サイトの別オリジンiframe（別ポート・別サブドメイン）はページ本体と同じFetch interceptionに現れるため、宛先だけで判定すると認証を貸すことになる
 - `--auto-render`は静的経路の`final_url`を描画するが、判定の基準は利用者が指定したURLのままとする
-- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=<cross-origin|page-navigation> origin=<遷移先のorigin>`を1回だけ出す
+- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=<cross-origin|page-navigation|popup> origin=<遷移先またはポップアップのorigin>`を1回だけ出す
+- 元のページを操作できるポップアップ（`opener`を持つもの）が開いたら、以後の送信をやめる。ポップアップは最上位ページを自分の`blob:`文書へ差し替えられ、その遷移はFetch interceptionに現れないためである
+- `Referer`が別オリジンの要求には付けない。別オリジンのCSSが`@import`や`url()`で選んだ要求が該当する。`Referer`が無い要求には付ける（`no-referrer`を返すサイトのAPI呼び出しを壊さないため）。このため、`no-referrer`を返す別オリジンのCSSが選んだGETには付く。応答はそのCSSの提供元から読めない
+- `--header`を指定したrender経路ではHTTPキャッシュを無効にする。認証済みの応答がキャッシュに残ると、同一サイトの別オリジンiframeが読めるためである
 - `--map`では、起点ページと、起点と同一オリジンのsitemapに付ける。`Sitemap:`行を読むためのrobots.txtと、別オリジンのsitemapには付けない
 - 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する
 - OOPIF（別サイトのiframe）・Service Worker・WebSocketの通信はFetch interceptionに現れないため、付かない

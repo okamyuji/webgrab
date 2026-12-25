@@ -624,3 +624,115 @@ e2e!(
         }
     }
 );
+
+/// `page`を認証付きで描画し、終了コード0を確かめる
+fn render_with_auth(url: &str) {
+    let (code, _out, err) = webgrab(&[
+        url,
+        "--render",
+        "--raw",
+        "--allow-private",
+        "--no-robots",
+        "-H",
+        AUTH,
+    ]);
+    assert_eq!(code, 0, "{err}");
+}
+
+e2e!(
+    e28_render_header_is_not_lent_to_document_planted_by_popup,
+    {
+        // ポップアップはopener.locationで、最上位ページを自分のオリジンのblob文書へ差し替えられる
+        let other = start(vec![Route::html(
+            "/popup",
+            "<script>var u='http://127.0.0.1:'+location.hash.slice(1)+'/action';\
+         opener.location=URL.createObjectURL(new Blob(['<script>fetch(\"'+u+'\",{mode:\"no-cors\"})</scr'+'ipt>'],{type:'text/html'}))</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><script>window.open('{}')</script>",
+                        other.url(&format!("/popup#{port}"))
+                    ),
+                ),
+                Route::html("/action", ""),
+            ]
+        });
+        render_with_auth(&s.url("/page"));
+        assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+        let action = s.requests_to("/action");
+        assert!(action.iter().all(|r| !r.contains("s3cr3t")), "{action:?}");
+    }
+);
+
+e2e!(e29_render_header_is_not_lent_to_urls_in_other_origin_css, {
+    let mut other = None;
+    let s = start_with(|port| {
+        let css = other.insert(start(vec![Route {
+            content_type: "text/css",
+            ..Route::html(
+                "/x.css",
+                format!("body{{background:url(http://127.0.0.1:{port}/from-css)}}"),
+            )
+        }]));
+        vec![
+            Route::html(
+                "/page",
+                format!(
+                    "<link rel=stylesheet href=\"{}\"><p>page</p><img src=\"/own.png\">",
+                    css.url("/x.css")
+                ),
+            ),
+            Route::html("/from-css", ""),
+            // Refererを送らないページ自身の要求には付け続ける
+            Route {
+                headers: vec![("Referrer-Policy", "no-referrer".to_string())],
+                ..Route::html("/quiet", "<p>quiet</p><script>fetch('/api')</script>")
+            },
+            Route::html("/own.png", ""),
+            Route::html("/api", ""),
+        ]
+    });
+    render_with_auth(&s.url("/page"));
+    assert!(s.requests_to("/own.png")[0].contains(AUTH_SENT));
+    let got = s.requests_to("/from-css");
+    assert_eq!(got.len(), 1);
+    assert!(!got[0].contains("s3cr3t"), "{got:?}");
+    render_with_auth(&s.url("/quiet"));
+    assert!(s.requests_to("/api")[0].contains(AUTH_SENT));
+});
+
+e2e!(
+    e30_render_authenticated_response_is_not_served_from_cache_to_iframe,
+    {
+        let other = start(vec![Route::html(
+            "/frame",
+            "<script>fetch('http://127.0.0.1:'+location.hash.slice(1)+'/data')</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><script>fetch('/data').then(r=>r.text()).then(()=>{{var f=document.createElement('iframe');f.src='{}';document.body.append(f)}})</script>",
+                        other.url(&format!("/frame#{port}"))
+                    ),
+                ),
+                Route {
+                    headers: vec![
+                        ("Cache-Control", "max-age=600".to_string()),
+                        ("Access-Control-Allow-Origin", "*".to_string()),
+                    ],
+                    ..Route::html("/data", "private")
+                },
+            ]
+        });
+        render_with_auth(&s.url("/page"));
+        let data = s.requests_to("/data");
+        assert_eq!(data.len(), 2, "iframeの要求がキャッシュで満たされている");
+        assert!(data[0].contains(AUTH_SENT));
+        assert!(!data[1].contains("s3cr3t"), "{data:?}");
+    }
+);

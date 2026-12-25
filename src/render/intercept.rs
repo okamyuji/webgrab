@@ -134,6 +134,17 @@ pub(super) async fn host_denial(
     }
 }
 
+/// 別オリジンのCSSなどが選んだ要求か、`Referer`が無ければページ自身の要求とみなす
+/// （`Referrer-Policy: no-referrer`を返すサイトのAPI呼び出しに付けるため）
+fn referred_by_other(sh: &Shared, ev: &EventRequestPaused) -> bool {
+    ev.request.headers.inner().as_object().is_some_and(|m| {
+        m.iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .filter_map(|(_, v)| Url::parse(v.as_str()?).ok())
+            .any(|r| sh.headers.for_url(&r).is_none())
+    })
+}
+
 /// 利用者ヘッダーを足した要求ヘッダー全体を返す。付けない要求では`None`（Chrome任せ）
 /// CDPの`headers`は差分でなく全置換なので、元のヘッダーも載せる
 fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
@@ -145,7 +156,7 @@ fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderE
     let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
         // iframeも最上位ページを遷移させられるため、最初のgotoとその転送以外は信用しない
         if *lock(&sh.goto_id).get_or_insert_with(|| id.clone()) != id {
-            sh.headers.drop_for("page-navigation", &url);
+            sh.headers.drop_for("page-navigation", url.as_str());
         }
         sh.headers.for_main(&url)
     } else if ev.frame_id != sh.main_frame {
@@ -159,7 +170,7 @@ fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderE
             left.insert(id);
             None
         } else {
-            h.filter(|_| !left.contains(&id))
+            h.filter(|_| !left.contains(&id) && !referred_by_other(sh, ev))
         }
     }?;
     let original = ev.request.headers.inner().as_object()?;

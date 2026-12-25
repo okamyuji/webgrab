@@ -16,6 +16,7 @@ use crate::error::{ExitCode, Result, WebgrabError};
 use crate::origin_headers::OriginHeaders;
 use crate::renderproxy::{self, HostCache, ProxyState, Resolution};
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::target::EventTargetCreated;
 use futures::StreamExt;
 use intercept::{Shared, install, lock, netguard_detail, netguard_warn_lines, sync_wait};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,6 +172,10 @@ async fn render_inner(url_str: &str, opts: &RenderOptions, deadline: Instant) ->
     if opts.no_sandbox {
         builder = builder.no_sandbox();
     }
+    if !opts.headers.is_empty() {
+        // 認証付きの応答がキャッシュに残ると、同一サイトの別オリジンiframeが読める
+        builder = builder.disable_cache();
+    }
     if let Some(p) = &opts.chrome_path {
         builder = builder.chrome_executable(p);
     }
@@ -277,6 +282,20 @@ async fn drive_inner(
     *lock(&shared_holder) = Some(shared.clone());
     let _monitor = AbortOnDrop(monitor);
     let _intercept = AbortOnDrop(intercept);
+    let mut targets = browser
+        .event_listener::<EventTargetCreated>()
+        .await
+        .map_err(|e| render_err("listener failed", e.to_string()))?;
+    let headers = opts.headers.clone();
+    let _popups = AbortOnDrop(tokio::spawn(async move {
+        while let Some(ev) = targets.next().await {
+            // ポップアップはopener経由で、最上位ページを自分の文書に差し替えられる
+            // blob:やabout:blankへの差し替えはinterceptに現れないため、開いた時点で送信をやめる
+            if ev.target_info.can_access_opener {
+                headers.drop_for("popup", &ev.target_info.url);
+            }
+        }
+    }));
 
     let blocked_now = |sh: &Shared| sh.main_blocked.load(Ordering::SeqCst);
     let netguard_err =

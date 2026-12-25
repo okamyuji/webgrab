@@ -56,6 +56,10 @@ impl OriginHeaders {
         })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.headers.is_empty()
+    }
+
     /// `url`へ送ってよいヘッダー、指定なし・別オリジン・`for_main`で外した後は`None`
     pub fn for_url(&self, url: &Url) -> Option<&HeaderMap> {
         (!self.headers.is_empty()
@@ -69,17 +73,17 @@ impl OriginHeaders {
     /// 途中のサイトが選んだ要求に認証情報を貸さないため
     pub fn for_main(&self, url: &Url) -> Option<&HeaderMap> {
         if url.origin() != self.origin {
-            self.drop_for("cross-origin", url);
+            self.drop_for("cross-origin", url.as_str());
         }
         self.for_url(url)
     }
 
     /// 以後どの要求にも付けない、最初の1回だけ理由と遷移先を通知する
-    pub fn drop_for(&self, reason: &str, url: &Url) {
+    pub fn drop_for(&self, reason: &str, url: &str) {
         if !self.headers.is_empty() && !self.dropped.swap(true, Ordering::SeqCst) {
             eprintln!(
                 "webgrab: warn=header-dropped reason={reason} origin={}",
-                url.origin().ascii_serialization()
+                Url::parse(url).map_or("null".into(), |u| u.origin().ascii_serialization())
             );
         }
     }
