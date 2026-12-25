@@ -1,2 +1,6 @@
 /target
 .DS_Store
+.code-review-graph/
+/lcov.info
+mutants.out*/
+/.claude/worktrees/

@@ -63,35 +63,155 @@ fn remove_element(html: &str, tag: &str) -> String {
 }
 
 /// HTMLをMarkdownへ変換する。危険なリンクスキームは無害化する。
+/// htmdは要素の入れ子を再帰でたどり、数千段でスタックを溢れさせてabortするため、
+/// 抽出と同じ深さ上限を変換前にも掛ける（--rawは抽出を通らない）。
 pub fn to_markdown(html: &str) -> Result<String> {
+    use crate::nesting::{MAX_NESTING_DEPTH, exceeds_nesting_depth};
+    if exceeds_nesting_depth(html, MAX_NESTING_DEPTH) {
+        return Err(
+            WebgrabError::new(ExitCode::Http, "html too deeply nested for conversion").with_detail(
+                format!("nesting depth exceeds {MAX_NESTING_DEPTH}; retry with --format html"),
+            ),
+        );
+    }
     let md = htmd::convert(html).map_err(|e| {
         WebgrabError::new(ExitCode::Internal, "markdown convert failed").with_detail(e.to_string())
     })?;
     Ok(sanitize_link_schemes(&md))
 }
 
-/// Markdownリンク/画像ターゲット `](...)` のうち、クリックでスクリプトが走りうる
-/// 実行系スキームだけを`unsafe-`接頭辞で無害化する（A03）。通常のURLや
-/// `data:image/png`等の非実行データURLはそのまま残す。
-fn sanitize_link_schemes(md: &str) -> String {
-    const DANGER: &[&str] = &[
-        "javascript:",
-        "vbscript:",
-        "data:text/html",
-        "data:image/svg+xml",
-    ];
+const DANGER_SCHEMES: &[&str] = &[
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+    "data:image/svg+xml",
+];
+
+/// リンクターゲットが始まる位置の区切り。戻り値は (区切りのバイト長, 直後の空白を読み飛ばすか)。
+/// 読み飛ばした空白の後ろへ`unsafe-`を入れるのは`](`と`]:`だけで、`<`では直後に入れる。
+fn link_delimiter_at(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
+    match bytes[i] {
+        b'<' => Some((1, false)),
+        b']' if matches!(bytes.get(i + 1), Some(b'(' | b':')) => Some((2, true)),
+        _ => None,
+    }
+}
+
+/// 文字参照の最大長。HTML5で最長の`&CounterClockwiseContourIntegral;`に合わせる。
+const MAX_CHAR_REF_BYTES: usize = 33;
+
+/// `s`（空でない）の先頭を、CommonMarkがリンク先で復号する単位で1つ読む。戻り値は
+/// (復号後の文字, 消費したバイト長)。対象は`\`＋ASCII記号と文字参照。名前付き参照の表は
+/// 危険スキームの綴りに現れる記号と、URLの途中で無視されるタブと改行だけを持つ（英字に
+/// 名前付き参照はない）。表にない名前は空白として返す。`&nbsp;`のような空白類がURLの
+/// 先頭で取り除かれる場合を拾うためで、途中にあれば呼び出し側で不一致になる。
+fn decode_link_unit(s: &str) -> (char, usize) {
+    let b = s.as_bytes();
+    if b[0] == b'\\' && b.get(1).is_some_and(u8::is_ascii_punctuation) {
+        return (b[1] as char, 2);
+    }
+    let first = s.chars().next().unwrap();
+    if first != '&' {
+        return (first, first.len_utf8());
+    }
+    let semi = b.iter().take(MAX_CHAR_REF_BYTES).position(|&c| c == b';');
+    let decoded = semi.and_then(|end| match &s[1..end] {
+        "colon" => Some(':'),
+        "sol" => Some('/'),
+        "plus" => Some('+'),
+        "Tab" => Some('\t'),
+        "NewLine" => Some('\n'),
+        name => {
+            let Some(num) = name.strip_prefix('#') else {
+                let is_name = name.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric());
+                return is_name.then_some(' ');
+            };
+            let (digits, radix) = match num.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (num, 10),
+            };
+            // from_str_radixは符号を受け付けるので、CommonMarkと同じく数字だけに限る。
+            if !digits.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            u32::from_str_radix(digits, radix)
+                .ok()
+                .and_then(char::from_u32)
+        }
+    });
+    match (decoded, semi) {
+        (Some(c), Some(end)) => (c, end + 1),
+        _ => ('&', 1),
+    }
+}
+
+/// レンダラとブラウザがURLとして解釈する形に直したうえで`scheme`に前方一致するか。
+/// 判定が字面だけを見ると、無害化をすり抜けた文字列があとで危険リンクへ戻る。
+/// - 制御文字（Cc）はどこにあっても読み飛ばす。C0・DEL・C1は出力段の
+///   `output::strip_terminal_controls`が削除し、タブと改行はURLの解釈時に無視される。
+/// - 文字参照と`\:`は復号する。
+/// - 先頭の空白類とU+FEFFは読み飛ばす。レンダラがURLの前後から取り除く。
+///
+/// 最初の不一致で打ち切るため、走査量は入力全体で線形に収まる。
+fn matches_scheme_ignoring_controls(s: &str, scheme: &str) -> bool {
+    let mut want = scheme.bytes().peekable();
+    let mut rest = s;
+    let mut at_start = true;
+    while let Some(&w) = want.peek() {
+        if rest.is_empty() {
+            return false;
+        }
+        let (c, len) = decode_link_unit(rest);
+        rest = &rest[len..];
+        if c.is_control() || (at_start && (c.is_whitespace() || c == '\u{feff}')) {
+            continue;
+        }
+        if !c.is_ascii() || (c as u8).to_ascii_lowercase() != w {
+            return false;
+        }
+        want.next();
+        at_start = false;
+    }
+    true
+}
+
+fn starts_with_danger_scheme(s: &str) -> bool {
+    DANGER_SCHEMES
+        .iter()
+        .any(|d| matches_scheme_ignoring_controls(s, d))
+}
+
+/// インラインリンク`](`、参照定義`]:`、オートリンク`<`のターゲットのうち、クリックで
+/// スクリプトが走りうる実行系スキームだけを`unsafe-`接頭辞で無害化する（A03）。
+/// 通常のURLや`data:image/png`等の非実行データURLはそのまま残す。文字は削らないため、
+/// `Mutex<T>`や生のHTMLタグ（`<a href="javascript:x">`）は変わらない。
+pub fn sanitize_link_schemes(md: &str) -> String {
+    let bytes = md.as_bytes();
     let mut out = String::with_capacity(md.len());
-    let mut rest = md;
-    while let Some(pos) = rest.find("](") {
-        out.push_str(&rest[..pos + 2]);
-        let after = &rest[pos + 2..];
-        let lower = after.to_ascii_lowercase();
-        if DANGER.iter().any(|d| lower.starts_with(d)) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some((delim_len, skip_ws)) = link_delimiter_at(bytes, i) else {
+            // 区切り以外は1文字ずつ写す。区切りと空白はASCIIなのでiは常にchar境界に乗る。
+            let ch = md[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
+        out.push_str(&md[i..i + delim_len]);
+        i += delim_len;
+        if skip_ws {
+            let ws = bytes[i..]
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                .count();
+            out.push_str(&md[i..i + ws]);
+            i += ws;
+        }
+        if starts_with_danger_scheme(&md[i..]) {
             out.push_str("unsafe-");
         }
-        rest = after;
     }
-    out.push_str(rest);
     out
 }
 
@@ -175,12 +295,37 @@ fn find_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-/// 可視テキストの文字数（Unicodeスカラー値）。エスカレーション判定と`static_chars`/`rendered_chars`に使う。
-/// script/style/noscriptを要素ごと除去し、タグを落とし、代表的な実体参照を1文字に戻し、
-/// 空白を畳んでtrimする。リンク先や画像URLは含まない。失敗しない。
-/// タグ境界に空白を挿入して、隣接する要素のテキストが単語として混在しないようにする。
+#[cfg(test)]
 pub fn visible_text_len(html: &str) -> usize {
-    let stripped = strip_non_content(html);
+    visible_text(html).chars().count()
+}
+
+/// 可視テキスト。文字数はエスカレーション判定と`static_chars`/`rendered_chars`に、
+/// 中身はブロック画面の判定に使う。
+/// script/style/noscriptを要素ごと除去し、タグを落とし、代表的な実体参照を1文字に戻し、
+/// 空白の連続を半角空白1つに畳んでtrimする。リンク先や画像URLやaltは含まない。失敗しない。
+/// タグ境界に空白を挿入して、隣接する要素のテキストが単語として混在しないようにする。
+pub fn visible_text(html: &str) -> String {
+    let decoded = strip_tags(&strip_non_content(html))
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    // 大きなページで語ごとのVecを作らないよう、畳みながら直接書き込む。
+    let mut out = String::with_capacity(decoded.len());
+    for word in decoded.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// コメントを中身ごと、タグを空白1つに置き換える。
+fn strip_tags(stripped: &str) -> String {
     let mut text = String::with_capacity(stripped.len());
     let mut i = 0usize;
     while i < stripped.len() {
@@ -211,33 +356,72 @@ pub fn visible_text_len(html: &str) -> usize {
         text.push(ch);
         i += ch.len_utf8();
     }
-    let text = text
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    let trimmed = text.trim();
-    let mut count = 0usize;
-    let mut last_was_space = true;
-    for c in trimmed.chars() {
-        if c.is_whitespace() {
-            if !last_was_space {
-                count += 1;
-                last_was_space = true;
-            }
-        } else {
-            count += 1;
-            last_was_space = false;
-        }
-    }
-    count
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_text_joins_link_split_phrase_and_collapses_spaces() {
+        assert_eq!(
+            visible_text("<p>Please <a href=\"/login\">log in</a> to continue</p>"),
+            "Please log in to continue"
+        );
+        assert_eq!(
+            visible_text("<p>log&nbsp;in\u{a0} to\n\n continue</p>"),
+            "log in to continue"
+        );
+        assert_eq!(
+            visible_text("<img alt=\"Access denied icon\"><p>Shop</p>"),
+            "Shop"
+        );
+        assert_eq!(visible_text(""), "");
+    }
+
+    #[test]
+    fn visible_text_len_collapses_unicode_spaces_and_counts_chars() {
+        assert_eq!(visible_text_len("\u{a0}a\u{a0}b "), 3);
+        assert_eq!(visible_text_len(" &nbsp; "), 0);
+        assert_eq!(visible_text_len("<p>あい\n\n う</p>"), 4);
+    }
+
+    fn nested_divs(depth: usize) -> String {
+        format!("{}x{}", "<div>".repeat(depth), "</div>".repeat(depth))
+    }
+
+    #[test]
+    fn markdown_conversion_rejects_too_deep_nesting_with_exit_4() {
+        let e = to_markdown(&nested_divs(2_000)).unwrap_err();
+        assert_eq!(e.code, ExitCode::Http);
+        assert!(e.message.contains("too deeply nested"), "{}", e.message);
+        let e = to_text(&nested_divs(2_000)).unwrap_err();
+        assert_eq!(e.code, ExitCode::Http);
+    }
+
+    #[test]
+    fn markdown_conversion_rejects_self_closed_and_unmatched_nesting() {
+        for unit in ["<div/>", "<div></i>", r#"<div a="/>">"#] {
+            let e = to_markdown(&unit.repeat(2_000)).unwrap_err();
+            assert_eq!(e.code, ExitCode::Http, "{unit}");
+        }
+    }
+
+    #[test]
+    fn markdown_conversion_accepts_nesting_at_the_limit() {
+        // テストスレッドの既定スタック（2MiB）はmainスレッド（8MiB）より小さく、
+        // 上限ちょうどの入力でも溢れるため、mainと同じ大きさのスタックで確かめる。
+        // 深さはhtmlとbodyの2段を含むので、divは上限より2段少なくする。
+        let md = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| to_markdown(&nested_divs(crate::nesting::MAX_NESTING_DEPTH - 2)))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(md.trim(), "x");
+    }
 
     #[test]
     fn converts_headings_links_code() {
@@ -260,6 +444,156 @@ mod tests {
 
         let md3 = to_markdown(r#"<a href="data:text/html,<script>1</script>">z</a>"#).unwrap();
         assert!(md3.contains("](unsafe-data:text/html"));
+    }
+
+    #[test]
+    fn sanitize_link_schemes_covers_three_forms() {
+        for (input, want) in [
+            ("[x](javascript:a)", "[x](unsafe-javascript:a)"),
+            ("[x](  javascript:a)", "[x](  unsafe-javascript:a)"),
+            ("<javascript:a>", "<unsafe-javascript:a>"),
+            ("[x]: javascript:a", "[x]: unsafe-javascript:a"),
+            ("[x]:\n  javascript:a", "[x]:\n  unsafe-javascript:a"),
+            ("[x](JavaScript:a)", "[x](unsafe-JavaScript:a)"),
+            ("<VBScript:a>", "<unsafe-VBScript:a>"),
+            ("[x](data:text/html,y)", "[x](unsafe-data:text/html,y)"),
+            (
+                "[x](data:image/svg+xml,y)",
+                "[x](unsafe-data:image/svg+xml,y)",
+            ),
+        ] {
+            assert_eq!(sanitize_link_schemes(input), want, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_link_schemes_sees_through_control_characters() {
+        // 制御文字は出力段が削除し、タブと改行はURLの解釈時に無視される。判定が
+        // これらで途切れると、無害化をすり抜けた文字列が出力時に危険リンクへ戻る。
+        for (input, want) in [
+            ("[x](\u{1}javascript:a)", "[x](unsafe-\u{1}javascript:a)"),
+            ("<\u{1}javascript:a>", "<unsafe-\u{1}javascript:a>"),
+            ("[x]: \u{1}javascript:a", "[x]: unsafe-\u{1}javascript:a"),
+            ("[x](java\tscript:a)", "[x](unsafe-java\tscript:a)"),
+            ("[x](java\nscript:a)", "[x](unsafe-java\nscript:a)"),
+            (
+                "[x](j\u{7f}a\u{85}vascript\u{1b}:a)",
+                "[x](unsafe-j\u{7f}a\u{85}vascript\u{1b}:a)",
+            ),
+            ("<data\u{0}:text/html,y>", "<unsafe-data\u{0}:text/html,y>"),
+        ] {
+            assert_eq!(sanitize_link_schemes(input), want, "input={input:?}");
+        }
+        // 制御文字だけで危険スキームにならないものは変えない。
+        for s in ["[x](\u{1}https://ok.test/)", "<\u{1}T>", "[x](java\u{1}"] {
+            assert_eq!(sanitize_link_schemes(s), s, "input={s:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_link_schemes_sees_through_markdown_escapes() {
+        // CommonMarkはリンク先の文字参照と`\`＋ASCII記号を復号する。判定が字面だけを
+        // 見ると、`javascript&colon;`がレンダラの側で`javascript:`へ戻る。
+        for (input, want) in [
+            ("[x](javascript&colon;a)", "[x](unsafe-javascript&colon;a)"),
+            ("[x](javascript&#58;a)", "[x](unsafe-javascript&#58;a)"),
+            ("[x](javascript&#x3A;a)", "[x](unsafe-javascript&#x3A;a)"),
+            ("[x](&#106;avascript:a)", "[x](unsafe-&#106;avascript:a)"),
+            ("[x](&#X4a;avascript:a)", "[x](unsafe-&#X4a;avascript:a)"),
+            ("[x](javascript\\:a)", "[x](unsafe-javascript\\:a)"),
+            ("[x]: javascript&colon;a", "[x]: unsafe-javascript&colon;a"),
+            ("[x]: vbscript\\:a", "[x]: unsafe-vbscript\\:a"),
+            (
+                "[x](<javascript&colon;a>)",
+                "[x](<unsafe-javascript&colon;a>)",
+            ),
+            // 復号した結果が制御文字なら、生の制御文字と同じく読み飛ばす。
+            ("[x](java&Tab;script:a)", "[x](unsafe-java&Tab;script:a)"),
+            ("[x](java&#10;script:a)", "[x](unsafe-java&#10;script:a)"),
+            (
+                "[x](java&NewLine;script&#1;:a)",
+                "[x](unsafe-java&NewLine;script&#1;:a)",
+            ),
+            (
+                "[x](data&colon;text&sol;html,y)",
+                "[x](unsafe-data&colon;text&sol;html,y)",
+            ),
+            (
+                "[x](data:image&sol;svg&plus;xml,y)",
+                "[x](unsafe-data:image&sol;svg&plus;xml,y)",
+            ),
+            // レンダラはURLの前後の空白類を取り除く。復号後に先頭へ来る空白類は読み飛ばす。
+            ("[x](&#32;javascript:a)", "[x](unsafe-&#32;javascript:a)"),
+            ("[x](&#xA0;javascript:a)", "[x](unsafe-&#xA0;javascript:a)"),
+            ("[x](&nbsp;javascript:a)", "[x](unsafe-&nbsp;javascript:a)"),
+            (
+                "[x](&NonBreakingSpace;&emsp;javascript:a)",
+                "[x](unsafe-&NonBreakingSpace;&emsp;javascript:a)",
+            ),
+            (
+                "[x](&CounterClockwiseContourIntegral;javascript:a)",
+                "[x](unsafe-&CounterClockwiseContourIntegral;javascript:a)",
+            ),
+            ("[x](\u{a0}javascript:a)", "[x](unsafe-\u{a0}javascript:a)"),
+            (
+                "[x](\u{feff}javascript:a)",
+                "[x](unsafe-\u{feff}javascript:a)",
+            ),
+            ("[x](< javascript:a>)", "[x](<unsafe- javascript:a>)"),
+            (
+                "[x]: <\u{3000}javascript:a>",
+                "[x]: <unsafe-\u{3000}javascript:a>",
+            ),
+        ] {
+            assert_eq!(sanitize_link_schemes(input), want, "input={input:?}");
+        }
+        // 空白類が途中にあるURLは、レンダラもブラウザも危険スキームとして解釈しない。
+        for s in [
+            "[x](java&nbsp;script:a)",
+            "[x](java&#32;script:a)",
+            "[x](java\u{a0}script:a)",
+            "[x](&nbsp;https://ok.test/)",
+            "[x](&1abc;javascript:a)",
+        ] {
+            assert_eq!(sanitize_link_schemes(s), s, "input={s:?}");
+        }
+        // CommonMarkが復号しない形は危険スキームにならないので変えない。
+        for s in [
+            "[x](javascript&amp;colon;a)",
+            "[x](javascript&#58a)",
+            "[x](javascript&#+58;a)",
+            "[x](javascript&#;a)",
+            "[x](javascript&#x;a)",
+            "[x](javascript&#1114112;a)",
+            "[x](javascript&unknown;a)",
+            "[x](javascript&COLON;a)",
+            "[x](java\\script:a)",
+            "[x](https://ok.test/?a=1&b=2;c)",
+            "[x](&日本語;a)",
+            "[x](&",
+            "[x](\\",
+            "[x](javascript&",
+        ] {
+            assert_eq!(sanitize_link_schemes(s), s, "input={s:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_link_schemes_keeps_everything_else_byte_identical() {
+        for s in [
+            "[x](https://ok.test/p)",
+            "[x](data:image/png;base64,AAAA)",
+            "struct G<T: ?Sized> { inner: Mutex<T> }",
+            r#"<a href="javascript:x">y</a>"#,
+            "<script>var s='javascript:a';</script>",
+            "a < b > c",
+            "[x]: javascript-ish",
+            "[x]javascript:a",
+            "[x] javascript:a",
+            "日本語のテキスト <T> です",
+        ] {
+            assert_eq!(sanitize_link_schemes(s), s, "input={s:?}");
+        }
     }
 
     #[test]

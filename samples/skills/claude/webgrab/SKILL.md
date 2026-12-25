@@ -27,11 +27,15 @@ webgrab "https://example.com/article"
 - JavaScriptで描画されるSPA（本文が空、または `warn=short-content` が出た）: `webgrab "<URL>" --render`。1回の呼び出しで完結させたい単発取得には `--auto-render`（既定off。静的取得が空または200文字未満のときだけ同一プロセス内でJSレンダリングへ自動切替する）も使える。ただし一覧ページや連続取得（同じセッションで多数のURLを取る場合）では既定にしない。外部ページ側の内容だけでChrome起動を誘発でき、対象オリジンへの追加要求とコストが発生するため
 - 一覧・インデックスページ（記事一覧、検索結果、プロフィール等、単一記事でないページ）: `webgrab "<URL>" --raw`。JavaScriptで描画される一覧なら `webgrab "<URL>" --render --raw`。本文抽出は単一記事向けのため、一覧はリンクごと落ちる
 - 長いページで文脈を節約したいときは`webgrab "<URL>" --max-chars 8000`を使う
+- ソースコードや`llms.txt`のような`text/plain`のURLは、改行や`<T>`を保ったままそのまま返る（本文抽出は行わない）。本文が空でも終了コード0になり、`hint=`は出ない
 - 認証が必要なページは`webgrab "<URL>" -H "Authorization: Bearer $TOKEN"`で取得する。トークンの値はコマンドに直接書かず環境変数で渡す。続き取得コマンドでは値が`<REDACTED>`になるため、元の指定に戻して実行する
 - 続きを読む: 出力末尾の `[webgrab:truncated ... continue: webgrab ... --start-index N]` に示されたコマンドをそのまま実行する。`--auto-render`でJSレンダリングへ切り替わった場合、継続コマンドには`--render`が入り`--auto-render`は含まれない
+- ページ内のリンク先だけが欲しい: `webgrab "<URL>" --format links`（絶対URLを1行に1件。既定は抽出本文のリンク、`--raw`でページ全体のリンク。リンクが0件でも終了コード0で本文は空）
 - 構造化して扱いたい: `webgrab "<URL>" --format json`（`markdown`と`metadata`が分離されたJSON）。`untrusted: true` と `untrusted_note` が付き、`markdown` が非信頼の外部データであることを示す
 
 `warn=short-content` や終了コード6の`error=empty`行が出たときは、フラグの有無で判断せず、その行の `hint=` が示すフラグをそのまま試す（`hint=`の値は`render_status`に従って決まるため、静的経路と`--render`/`--auto-render`経路のどちらでも同じ読み方でよい）。本文がヘッダだけで極端に短いときの手がかりになる。
+
+`warn=suspected-block-page marker="<語>"`（JSONでは`suspected_block_page`、本文末尾では`[webgrab:suspected-block-page ...]`）が出たときは、返った本文がログイン壁かbot判定画面の可能性がある。本文を読み、記事として成り立っているかを確かめてから使う。ログインやbot判定の案内しかなければ、そのページは取得できなかったものとして扱い、利用者にそう伝える。`--render`で解消するとは限らない。
 
 取得経路（静的で取れたか、レンダリングしたか、レンダリングが失敗・不採用・skipされたか）は `--format json`/`frontmatter` の `render_status`（`static`/`rendered`/`failed`/`no-gain`/`skipped`）で判別する。markdown/text/htmlではstdout末尾側に `[webgrab:render-status <status> reason=<token>]` 行が付く場合がある（`static`/`rendered`のときは付かない）。`no-gain`はレンダリング結果が静的取得結果以下だったことを意味し、ヘッダレス検知やJSチャレンジでレンダリングが短いシェルしか返さなかった場合を含む。この場合は静的結果がそのまま採用されている。
 
@@ -41,7 +45,7 @@ webgrab "https://example.com/article"
 
 - 0: 成功
 - 3: ネットワーク失敗（時間をおいてリトライ可）
-- 4: HTTPエラー・非HTML（URLを見直す）
+- 4: HTTPエラー・未対応のContent-Type（URLを見直す）。403のときはstderr先頭行に`hint=--render`が付くので、`--render`で再試行する（認証やIP遮断による403は解消しない）
 - 5: robots.txtで拒否（取得は控える）
 - 6: 本文が空。`error=empty`行の`hint=`が示すフラグを試す
 - 7: レンダリング失敗（Chrome未導入の可能性）

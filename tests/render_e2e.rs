@@ -23,6 +23,11 @@ fn all_routes() -> Vec<Route> {
         short_static(),
         big_gzip(),
         dom_bomb(),
+        redirect_old(),
+        dir_page(),
+        replace_page(),
+        push_page(),
+        short_push(),
     ];
     v.extend(csr_xhr());
     v
@@ -305,10 +310,92 @@ e2e!(e16_no_sandbox_warns_when_chrome_launches, {
     );
 });
 
+// 設計10 §6のE16〜E20（render後URLの採用）。既存の`e16_no_sandbox_...`は設計08の項目であり、
+// 番号は設計書ごとに独立している。
+e2e!(e16_redirect_target_becomes_base_url, {
+    let s = start(all_routes());
+    let (code, out, err) = webgrab(&[&s.url("/old"), "--render", "--allow-private", "--no-robots"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("URL Source: {}", s.url("/dir/page"))),
+        "{out}"
+    );
+    assert!(out.contains(&s.url("/dir/next.html")), "{out}");
+});
+
+e2e!(e17_location_replace_updates_url_and_continue_command, {
+    let s = start(all_routes());
+    let (code, out, err) = webgrab(&[
+        &s.url("/replace"),
+        "--auto-render",
+        "--allow-private",
+        "--no-robots",
+        "--format",
+        "json",
+        "--max-chars",
+        "50",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["render_status"], "rendered", "{out}");
+    assert_eq!(v["url"], s.url("/dir/page"), "{out}");
+    let cc = v["continue_command"].as_str().unwrap();
+    assert!(cc.contains(&s.url("/dir/page")), "{cc}");
+});
+
+e2e!(e18_pushstate_changes_path_within_same_origin, {
+    let s = start(all_routes());
+    let (code, out, err) = webgrab(&[
+        &s.url("/push"),
+        "--render",
+        "--allow-private",
+        "--no-robots",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_PUSH), "{out}");
+    assert!(
+        out.contains(&format!("URL Source: {}", s.url("/dir/pushed"))),
+        "{out}"
+    );
+});
+
+e2e!(e19_cross_origin_replace_adopts_landing_port, {
+    let b = start(vec![dir_page()]);
+    let a = start(vec![cross_replace(&b.url("/dir/page"))]);
+    let (code, out, err) = webgrab(&[
+        &a.url("/cross"),
+        "--render",
+        "--allow-private",
+        "--no-robots",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(SENTINEL_DIR), "{out}");
+    assert!(
+        out.contains(&format!("URL Source: {}", b.url("/dir/page"))),
+        "{out}"
+    );
+});
+
+e2e!(e20_no_gain_keeps_static_url, {
+    let s = start(all_routes());
+    let (code, out, err) = webgrab(&[
+        &s.url("/short_push"),
+        "--auto-render",
+        "--allow-private",
+        "--no-robots",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["render_status"], "no-gain", "{out}");
+    assert_eq!(v["url"], s.url("/short_push"), "{out}");
+});
+
 const AUTH: &str = "Authorization: Bearer s3cr3t-token";
 const AUTH_SENT: &str = "authorization: bearer s3cr3t-token";
 
-e2e!(e17_header_reaches_page_and_same_origin_xhr_only, {
+e2e!(e21_header_reaches_page_and_same_origin_xhr_only, {
     let other = start(vec![Route::html("/pixel", "")]);
     let mut routes = csr_xhr();
     routes[0].headers = vec![("Set-Cookie", "sid=page-cookie; Path=/".to_string())];
@@ -341,7 +428,7 @@ e2e!(e17_header_reaches_page_and_same_origin_xhr_only, {
 });
 
 e2e!(
-    e18_render_cross_origin_redirect_never_leaks_or_lends_header,
+    e22_render_cross_origin_redirect_never_leaks_or_lends_header,
     {
         // 転送先のページが元オリジンへ要求を出しても、認証ヘッダを貸さない
         // 元オリジンのポートはURLフラグメントで転送先へ渡す（サーバの起動順が循環するため）
@@ -379,7 +466,7 @@ e2e!(
     }
 );
 
-e2e!(e19_render_same_origin_redirect_keeps_header, {
+e2e!(e23_render_same_origin_redirect_keeps_header, {
     let s = start(vec![redirect("/old", "/static".into()), static_article()]);
     let (code, out, err) = webgrab(&[
         &s.url("/old"),
@@ -394,7 +481,7 @@ e2e!(e19_render_same_origin_redirect_keeps_header, {
     assert!(s.requests_to("/static")[0].contains(AUTH_SENT));
 });
 
-e2e!(e20_auto_render_escalation_keeps_header, {
+e2e!(e24_auto_render_escalation_keeps_header, {
     let s = start(csr_xhr());
     let (code, out, err) = webgrab(&[
         &s.url("/csr_xhr"),
@@ -413,7 +500,7 @@ e2e!(e20_auto_render_escalation_keeps_header, {
 });
 
 e2e!(
-    e21_render_header_stays_dropped_when_other_origin_navigates_back,
+    e25_render_header_stays_dropped_when_other_origin_navigates_back,
     {
         let other = start(vec![Route::html(
             "/landing",
@@ -442,7 +529,7 @@ e2e!(
 );
 
 e2e!(
-    e22_render_header_is_not_lent_to_requests_chosen_by_other_origin,
+    e26_render_header_is_not_lent_to_requests_chosen_by_other_origin,
     {
         // 別ポートは同一サイトなので、iframeも画像の転送も親と同じFetch interceptionに現れる
         let other = start(vec![Route::html(
@@ -492,7 +579,7 @@ e2e!(
 );
 
 e2e!(
-    e23_render_header_is_not_lent_to_navigation_started_by_iframe,
+    e27_render_header_is_not_lent_to_navigation_started_by_iframe,
     {
         for script in [
             "top.location.href=u",

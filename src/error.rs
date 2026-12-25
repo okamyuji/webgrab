@@ -42,6 +42,8 @@ pub struct WebgrabError {
     pub detail: Option<String>,
     /// 先頭行に付加する機械可読トークン（例: `hint=--render/--raw`）。
     pub tokens: Vec<(&'static str, String)>,
+    /// 失敗するまでに本文として受け取ったバイト数。`--max-bytes`の残りから引くために使う。
+    pub consumed: u64,
 }
 
 const DETAIL_MAX_BYTES: usize = 512;
@@ -52,73 +54,54 @@ const DETAIL_MAX_BYTES: usize = 512;
 pub fn sanitize_detail(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(DETAIL_MAX_BYTES + 4));
     let mut chars = s.chars().peekable();
-
     while let Some(c) = chars.next() {
-        // Handle ANSI CSI sequences (ESC [ params final) with bounded lookahead.
-        // CSI final byte is in range 0x40–0x7E. If no final byte found within bounded
-        // lookahead (100 chars), drop the ESC and '[', continue with remaining text.
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            let mut saved_chars = Vec::new();
-            let mut found_final = false;
-            chars.next(); // skip '['
-            for _ in 0..100 {
-                if chars.peek().is_some() {
-                    let ch_to_check = chars.next().unwrap();
-                    saved_chars.push(ch_to_check);
-                    // CSI final byte: 0x40–0x7E (ASCII @–~)
-                    if ch_to_check.len_utf8() == 1 {
-                        let b = ch_to_check as u8;
-                        if (0x40..=0x7E).contains(&b) {
-                            found_final = true;
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-            if found_final {
-                if out.len() + 1 > DETAIL_MAX_BYTES {
-                    out.push('…');
-                    return out;
-                }
-                out.push(' ');
-            } else {
-                // 終端バイトが無いならCSIではない。ESCだけをC0として落とし、`[`と
-                // 後続テキストは本文として残す（誤って1文字消すと診断が読めなくなる）。
-                if out.len() + 1 > DETAIL_MAX_BYTES {
-                    out.push('…');
-                    return out;
-                }
-                out.push('[');
-                for ch in saved_chars {
-                    let c = match ch {
-                        '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
-                        '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' => continue,
-                        c => c,
-                    };
-                    if out.len() + c.len_utf8() > DETAIL_MAX_BYTES {
-                        out.push('…');
-                        return out;
-                    }
-                    out.push(c);
-                }
-            }
-            continue;
-        }
-
-        let c = match c {
-            '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
-            '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' => continue,
-            c => c,
+        let room = if c == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
+            push_csi(&mut out, &mut chars)
+        } else {
+            push_text(&mut out, c)
         };
-        if out.len() + c.len_utf8() > DETAIL_MAX_BYTES {
-            out.push('…');
-            return out;
+        if !room {
+            break;
         }
-        out.push(c);
     }
     out
+}
+
+/// CSIの終端を探す文字数。終端が来ない長い入力で、どこまでもCSIとして読み続けないための上限。
+const CSI_LOOKAHEAD: usize = 100;
+
+/// `ESC [`の後を読み、終端バイト（0x40–0x7E）があれば空白1つにする。
+/// 終端バイトが無いならCSIではない。ESCだけをC0として落とし、`[`と
+/// 後続テキストは本文として残す（誤って1文字消すと診断が読めなくなる）。
+fn push_csi(out: &mut String, chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
+    let mut read = Vec::new();
+    for ch in chars.by_ref().take(CSI_LOOKAHEAD) {
+        if ch.is_ascii() && (0x40..=0x7E).contains(&(ch as u8)) {
+            return push_capped(out, ' ');
+        }
+        read.push(ch);
+    }
+    push_capped(out, '[') && read.into_iter().all(|ch| push_text(out, ch))
+}
+
+/// 1文字を本文として足す。改行・タブ・行区切りは空白にし、C0/DEL/C1制御文字は落とす。
+fn push_text(out: &mut String, c: char) -> bool {
+    let c = match c {
+        '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
+        '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}' => return true,
+        c => c,
+    };
+    push_capped(out, c)
+}
+
+/// 上限に収まれば足してtrueを返す。収まらなければ`…`で閉じてfalseを返す。
+fn push_capped(out: &mut String, c: char) -> bool {
+    if out.len() + c.len_utf8() > DETAIL_MAX_BYTES {
+        out.push('…');
+        return false;
+    }
+    out.push(c);
+    true
 }
 
 impl WebgrabError {
@@ -128,7 +111,13 @@ impl WebgrabError {
             message: message.into(),
             detail: None,
             tokens: Vec::new(),
+            consumed: 0,
         }
+    }
+
+    pub fn with_consumed(mut self, consumed: u64) -> Self {
+        self.consumed = consumed;
+        self
     }
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -291,5 +280,37 @@ mod tests {
         let input = "\u{1b}mtext";
         let d = sanitize_detail(input);
         assert_eq!(d, "mtext");
+    }
+
+    #[test]
+    fn sanitize_detail_handles_csi_and_size_boundaries() {
+        let full = "a".repeat(DETAIL_MAX_BYTES);
+        let near = "a".repeat(DETAIL_MAX_BYTES - 2);
+        let ones = "1".repeat(100);
+        let cases = [
+            (
+                "未終端CSIは多バイト文字を残し制御文字を空白へ畳む",
+                format!("\u{1b}[あ\t{}", "1".repeat(98)),
+                format!("[あ {}", "1".repeat(98)),
+            ),
+            (
+                "上限到達後の終端CSIは空白へ畳まず切り詰める",
+                format!("{full}\u{1b}[31mtail"),
+                format!("{full}…"),
+            ),
+            (
+                "上限到達後の未終端CSIは`[`を出さず切り詰める",
+                format!("{full}\u{1b}[{ones}"),
+                format!("{full}…"),
+            ),
+            (
+                "未終端CSIの本文の途中で切り詰める",
+                format!("{near}\u{1b}[{ones}"),
+                format!("{near}[1…"),
+            ),
+        ];
+        for (name, raw, want) in cases {
+            assert_eq!(sanitize_detail(&raw), want, "{name}");
+        }
     }
 }

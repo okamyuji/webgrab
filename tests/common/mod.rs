@@ -15,6 +15,10 @@ pub struct Route {
     pub content_type: &'static str,
     pub headers: Vec<(&'static str, String)>,
     pub delay_ms: u64,
+    /// `Content-Length`を本文の長さと別に宣言する（本文の途中で切れる応答を作る）。
+    pub declared_len: Option<usize>,
+    /// ステータス行のステータス部（例: `302 Found`）。
+    pub status: &'static str,
 }
 
 impl Route {
@@ -25,6 +29,21 @@ impl Route {
             content_type: "text/html; charset=utf-8",
             headers: vec![],
             delay_ms: 0,
+            declared_len: None,
+            status: "200 OK",
+        }
+    }
+
+    /// `location`へ転送する空応答。
+    pub fn redirect(path: &'static str, status: &'static str, location: impl Into<String>) -> Self {
+        Route {
+            path,
+            body: Vec::new(),
+            content_type: "text/html; charset=utf-8",
+            headers: vec![("Location", location.into())],
+            delay_ms: 0,
+            declared_len: None,
+            status,
         }
     }
 }
@@ -72,7 +91,16 @@ pub fn start_with(routes: impl FnOnce(u16) -> Vec<Route>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
-    let routes = Arc::new(routes(port));
+    // 本文はポートが決まる前に作るので、自分自身を指す絶対URLは`{origin}`と書いておく。
+    let origin = format!("http://127.0.0.1:{port}");
+    let routes: Vec<Route> = routes(port)
+        .into_iter()
+        .map(|r| Route {
+            body: with_origin(r.body, &origin),
+            ..r
+        })
+        .collect();
+    let routes = Arc::new(routes);
     let stop_t = stop.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_t = requests.clone();
@@ -97,6 +125,25 @@ pub fn start_with(routes: impl FnOnce(u16) -> Vec<Route>) -> Server {
     }
 }
 
+fn with_origin(body: Vec<u8>, origin: &str) -> Vec<u8> {
+    const MARK: &[u8] = b"{origin}";
+    if !body.windows(MARK.len()).any(|w| w == MARK) {
+        return body;
+    }
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body.as_slice();
+    while !rest.is_empty() {
+        if rest.starts_with(MARK) {
+            out.extend_from_slice(origin.as_bytes());
+            rest = &rest[MARK.len()..];
+        } else {
+            out.push(rest[0]);
+            rest = &rest[1..];
+        }
+    }
+    out
+}
+
 fn serve_one(mut stream: TcpStream, routes: &[Route], requests: &Mutex<Vec<String>>) {
     let mut buf = [0u8; 8192];
     let n = stream.read(&mut buf).unwrap_or(0);
@@ -115,15 +162,10 @@ fn serve_one(mut stream: TcpStream, routes: &[Route], requests: &Mutex<Vec<Strin
             if delay > 0 {
                 thread::sleep(Duration::from_millis(delay));
             }
-            // Locationを持つルートはリダイレクトとして応答する
-            let status = if headers.iter().any(|(k, _)| *k == "Location") {
-                "302 Found"
-            } else {
-                "200 OK"
-            };
             let mut head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                body.len()
+                "HTTP/1.1 {}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                r.status,
+                r.declared_len.unwrap_or(body.len())
             );
             for (k, v) in headers {
                 head.push_str(&format!("{k}: {v}\r\n"));
@@ -240,6 +282,8 @@ pub fn csr_xhr() -> Vec<Route> {
         content_type: "text/html; charset=utf-8",
         headers: vec![],
         delay_ms: 1000,
+        declared_len: None,
+        status: "200 OK",
     };
     vec![page, api]
 }
@@ -247,6 +291,7 @@ pub fn csr_xhr() -> Vec<Route> {
 pub fn redirect(path: &'static str, to: String) -> Route {
     Route {
         headers: vec![("Location", to)],
+        status: "302 Found",
         ..Route::html(path, "")
     }
 }
@@ -272,6 +317,98 @@ pub fn short_static() -> Route {
     )
 }
 
+/// 200で返るbot判定画面（約250字の英文）。
+pub fn block_page() -> Route {
+    Route::html(
+        "/blocked",
+        page(
+            "Just a moment...",
+            "<main><h1>One more step</h1><p>We need to verify you are human before you can open this page. \
+             This check runs automatically and usually finishes within a few seconds. Keep this tab open, \
+             make sure cookies and JavaScript are enabled, and the page will reload on its own as soon as \
+             the check succeeds. Contact the site owner if this keeps happening.</p></main>",
+        ),
+    )
+}
+
+/// bot判定の語を含む2,500字以上の解説記事。
+pub fn long_captcha_article() -> Route {
+    let para = "<p>Some sites show a page that says checking your browser before they let a visitor in. \
+                This article explains how those interstitial pages work, why operators deploy them, and \
+                what an automated client can do when it meets one during an ordinary fetch.</p>";
+    Route::html(
+        "/captcha-article",
+        page(
+            "How bot checks work",
+            &format!(
+                "<article><h1>How bot checks work</h1>{}</article>",
+                para.repeat(12)
+            ),
+        ),
+    )
+}
+
+const FILLER: &str = "Members get early access to new chapters, a reading list that syncs across devices, \
+                      and a weekly digest of stories picked by our editors. ";
+
+/// タイトルに語が無く、本文の先頭だけに語があるログイン壁。
+pub fn body_only_wall() -> Route {
+    Route::html(
+        "/body-only",
+        page(
+            "The Weekly Story",
+            &format!(
+                "<main><p>Sign in to continue reading this story.</p><p>{}</p></main>",
+                FILLER.repeat(3)
+            ),
+        ),
+    )
+}
+
+/// 定型句の途中にリンクがあるログイン壁。markdownでは`[log in](url)`に分かれる。
+pub fn link_wall() -> Route {
+    Route::html(
+        "/link-wall",
+        page(
+            "Members",
+            &format!(
+                "<main><p>Please <a href=\"/login\">log in</a> to continue reading.</p><p>{}</p></main>",
+                FILLER.repeat(2)
+            ),
+        ),
+    )
+}
+
+/// 可視テキストは2,000字未満だが、タグを含めたHTMLは2,000字を超えるログイン壁。
+pub fn tag_heavy_wall() -> Route {
+    let rows = "<tr><td><span class=\"plan-name\"><em>Plan</em></span></td><td><span class=\"plan-price\"><em>$5</em></span></td></tr>"
+        .repeat(40);
+    Route::html(
+        "/tag-heavy",
+        page(
+            "Account",
+            &format!(
+                "<main><p>You need to log in to continue. {}</p><table>{rows}</table></main>",
+                FILLER.repeat(2)
+            ),
+        ),
+    )
+}
+
+/// 画像のaltにだけ定型句がある普通の短いページ。
+pub fn alt_only_page() -> Route {
+    Route::html(
+        "/alt-only",
+        page(
+            "Shop",
+            &format!(
+                "<main><img src=\"/i.png\" alt=\"Are you a robot illustration\"><p>{}</p></main>",
+                FILLER.repeat(3)
+            ),
+        ),
+    )
+}
+
 pub fn big_gzip() -> Route {
     Route {
         path: "/big_gzip",
@@ -279,6 +416,8 @@ pub fn big_gzip() -> Route {
         content_type: "text/html; charset=utf-8",
         headers: vec![("Content-Encoding", "gzip".to_string())],
         delay_ms: 0,
+        declared_len: None,
+        status: "200 OK",
     }
 }
 
@@ -289,6 +428,88 @@ pub fn dom_bomb() -> Route {
         format!(
             "<html><head><meta charset=\"utf-8\"><title>dom</title></head><body><div id=\"app\">{SENTINEL_DOM}</div>\
          <script>var s='<p>'+'y'.repeat(1048576)+'</p>';document.getElementById('app').innerHTML=s+s+s;</script></body></html>"
+        ),
+    )
+}
+
+pub const SENTINEL_DIR: &str = "SENTINEL-DIR-1c3e";
+pub const SENTINEL_PUSH: &str = "SENTINEL-PUSH-4d6a";
+pub const SENTINEL_NOGAIN: &str = "SENTINEL-NOGAIN-8b2f";
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<html><head><meta charset=\"utf-8\"><title>{title}</title></head><body>{body}</body></html>"
+    )
+}
+
+/// 転送・遷移の着地点。相対リンク`next.html`で基準URLの解決を確かめる。
+pub fn dir_page() -> Route {
+    let para = "これはリダイレクト先の本文です。抽出アルゴリズムが本文と認識できる十分な長さの日本語文章を用意しています。さらに文章を続けて厚みを持たせます。";
+    Route::html(
+        "/dir/page",
+        page(
+            "dir",
+            &format!(
+                "<article><h1>記事 {SENTINEL_DIR}</h1><p>{para}</p><p>{para}</p><p>{para}</p>\
+                 <p>続きは<a href=\"next.html\">next</a>にあります。</p></article>"
+            ),
+        ),
+    )
+}
+
+/// `/old` から `/dir/page` への302転送。
+pub fn redirect_old() -> Route {
+    Route::redirect("/old", "302 Found", "/dir/page")
+}
+
+/// 読み込み中に同期実行される`location.replace`で`/dir/page`へ移る短いページ。
+pub fn replace_page() -> Route {
+    Route::html(
+        "/replace",
+        page(
+            "replace",
+            "<p>読み込み中</p><script>location.replace('/dir/page');</script>",
+        ),
+    )
+}
+
+/// 同一オリジンのまま`history.pushState`でパスを変えるページ。
+pub fn push_page() -> Route {
+    let para = "これはpushStateでパスだけを変えるページの本文です。抽出アルゴリズムが本文と認識できる十分な長さの日本語文章を用意しています。さらに続けます。";
+    Route::html(
+        "/push",
+        page(
+            "push",
+            &format!(
+                "<article><h1>記事 {SENTINEL_PUSH}</h1><p>{para}</p><p>{para}</p><p>{para}</p></article>\
+                 <script>history.pushState({{}}, '', '/dir/pushed');</script>"
+            ),
+        ),
+    )
+}
+
+/// 別オリジン（別ポート）へ`location.replace`で移るページ。
+pub fn cross_replace(target: &str) -> Route {
+    Route::html(
+        "/cross",
+        page(
+            "cross",
+            &format!("<p>移動中</p><script>location.replace('{target}');</script>"),
+        ),
+    )
+}
+
+/// 静的本文が200文字未満で、JSが本文をさらに短くしつつ`history.pushState`でパスを変える。
+/// `short_static`は他のテストが参照するため、別fixtureにする。
+pub fn short_push() -> Route {
+    Route::html(
+        "/short_push",
+        page(
+            "short push",
+            &format!(
+                "<article id=\"a\"><p>これは百五十文字程度の短い本文です {SENTINEL_NOGAIN}。抽出器が本文として認識できる長さはありますが二百文字には届きません。no-gain判定の確認用の固定文です。末尾。</p></article>\
+                 <script>document.getElementById('a').innerHTML='<p>短い</p>';history.pushState({{}}, '', '/dir/pushed');</script>"
+            ),
         ),
     )
 }
