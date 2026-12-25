@@ -440,3 +440,53 @@ e2e!(
         assert!(back.iter().all(|r| !r.contains("s3cr3t")), "{back:?}");
     }
 );
+
+e2e!(
+    e22_render_header_is_not_lent_to_requests_chosen_by_other_origin,
+    {
+        // 別ポートは同一サイトなので、iframeも画像の転送も親と同じFetch interceptionに現れる
+        let other = start(vec![Route::html(
+            "/frame",
+            "<script>fetch('http://127.0.0.1:'+location.hash.slice(1)+'/from-frame',{mode:'no-cors',method:'POST'})</script>",
+        )]);
+        let mut hop = None;
+        let s = start_with(|port| {
+            let hop = hop.insert(start(vec![redirect(
+                "/hop",
+                format!("http://127.0.0.1:{port}/from-hop"),
+            )]));
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><iframe src=\"{}\"></iframe><img src=\"{}\"><script>fetch('/moved')</script>",
+                        other.url(&format!("/frame#{port}")),
+                        hop.url("/hop"),
+                    ),
+                ),
+                Route::html("/from-frame", ""),
+                Route::html("/from-hop", ""),
+                redirect("/moved", "/moved-to".into()),
+                Route::html("/moved-to", ""),
+            ]
+        });
+        let (code, _out, err) = webgrab(&[
+            &s.url("/page"),
+            "--render",
+            "--raw",
+            "--allow-private",
+            "--no-robots",
+            "-H",
+            AUTH,
+        ]);
+        assert_eq!(code, 0, "{err}");
+        assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+        // 同一オリジン内で完結する転送では認証を保つ
+        assert!(s.requests_to("/moved-to")[0].contains(AUTH_SENT));
+        for path in ["/from-frame", "/from-hop"] {
+            let got = s.requests_to(path);
+            assert_eq!(got.len(), 1, "{path}");
+            assert!(!got[0].contains("s3cr3t"), "{path}: {got:?}");
+        }
+    }
+);

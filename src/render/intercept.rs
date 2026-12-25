@@ -19,6 +19,7 @@ use chromiumoxide::cdp::browser_protocol::network::{
 use chromiumoxide::cdp::browser_protocol::page::FrameId;
 use chromiumoxide::page::Page;
 use futures::{Stream, StreamExt};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ pub(super) struct Shared {
     pub(super) allow_private: bool,
     pub(super) main_frame: FrameId,
     pub(super) headers: Arc<OriginHeaders>,
+    /// 転送の途中で一度でも対象オリジンを離れたサブリソース要求の`network_id`
+    pub(super) left_origin: Mutex<HashSet<String>>,
 }
 
 /// interceptが受け取ったイベントの処理完了を最大500ms待つ（設計§4.2 手順6）。
@@ -135,8 +138,20 @@ fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderE
     let url = Url::parse(&ev.request.url).ok()?;
     let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
         sh.headers.for_main(&url)
+    } else if ev.frame_id != sh.main_frame {
+        // 同一サイトの別オリジンiframeもこのセッションに現れるため、iframe発の要求には付けない
+        None
     } else {
-        sh.headers.for_url(&url)
+        // 別オリジンが転送先に選んだ要求へ付けないよう、転送の連鎖ごとに離脱を覚える
+        let id = ev.network_id.as_ref().map(|n| n.inner().to_string());
+        let mut left = lock(&sh.left_origin);
+        let h = sh.headers.for_url(&url);
+        if h.is_none() {
+            left.extend(id);
+            None
+        } else {
+            h.filter(|_| !id.is_some_and(|i| left.contains(&i)))
+        }
     }?;
     let original = ev.request.headers.inner().as_object()?;
     let kept = original
@@ -171,6 +186,7 @@ pub(super) async fn install(
         allow_private: opts.allow_private,
         main_frame,
         headers: opts.headers.clone(),
+        left_origin: Mutex::new(HashSet::new()),
     });
 
     page.execute(EnableParams::default())
