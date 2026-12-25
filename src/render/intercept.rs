@@ -49,6 +49,8 @@ pub(super) struct Shared {
     pub(super) allow_private: bool,
     pub(super) main_frame: FrameId,
     pub(super) headers: Arc<OriginHeaders>,
+    /// 最初の`goto`の`network_id`、転送の間は変わらない
+    pub(super) goto_id: Mutex<Option<String>>,
     /// 転送の途中で一度でも対象オリジンを離れたサブリソース要求の`network_id`
     pub(super) left_origin: Mutex<HashSet<String>>,
 }
@@ -136,21 +138,28 @@ pub(super) async fn host_denial(
 /// CDPの`headers`は差分でなく全置換なので、元のヘッダーも載せる
 fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
     let url = Url::parse(&ev.request.url).ok()?;
+    let id = ev
+        .network_id
+        .as_ref()
+        .map_or_else(String::new, |n| n.inner().to_string());
     let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
+        // iframeも最上位ページを遷移させられるため、最初のgotoとその転送以外は信用しない
+        if *lock(&sh.goto_id).get_or_insert_with(|| id.clone()) != id {
+            sh.headers.drop_for("page-navigation", &url);
+        }
         sh.headers.for_main(&url)
     } else if ev.frame_id != sh.main_frame {
         // 同一サイトの別オリジンiframeもこのセッションに現れるため、iframe発の要求には付けない
         None
     } else {
         // 別オリジンが転送先に選んだ要求へ付けないよう、転送の連鎖ごとに離脱を覚える
-        let id = ev.network_id.as_ref().map(|n| n.inner().to_string());
         let mut left = lock(&sh.left_origin);
         let h = sh.headers.for_url(&url);
         if h.is_none() {
-            left.extend(id);
+            left.insert(id);
             None
         } else {
-            h.filter(|_| !id.is_some_and(|i| left.contains(&i)))
+            h.filter(|_| !left.contains(&id))
         }
     }?;
     let original = ev.request.headers.inner().as_object()?;
@@ -186,6 +195,7 @@ pub(super) async fn install(
         allow_private: opts.allow_private,
         main_frame,
         headers: opts.headers.clone(),
+        goto_id: Mutex::new(None),
         left_origin: Mutex::new(HashSet::new()),
     });
 

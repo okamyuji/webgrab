@@ -490,3 +490,50 @@ e2e!(
         }
     }
 );
+
+e2e!(
+    e23_render_header_is_not_lent_to_navigation_started_by_iframe,
+    {
+        for script in [
+            "top.location.href=u",
+            "var f=document.createElement('form');f.method='post';f.target='_top';f.action=u;document.body.append(f);f.submit()",
+        ] {
+            let other = start(vec![Route::html(
+                "/frame",
+                format!(
+                    "<body><script>var u='http://127.0.0.1:'+location.hash.slice(1)+'/action';{script}</script></body>"
+                ),
+            )]);
+            let s = start_with(|port| {
+                vec![
+                    Route::html(
+                        "/page",
+                        format!(
+                            "<p>page</p><iframe src=\"{}\"></iframe>",
+                            other.url(&format!("/frame#{port}"))
+                        ),
+                    ),
+                    Route::html("/action", "<p>action</p>"),
+                ]
+            });
+            let (code, _out, err) = webgrab(&[
+                &s.url("/page"),
+                "--render",
+                "--raw",
+                "--allow-private",
+                "--no-robots",
+                "-H",
+                AUTH,
+            ]);
+            assert_eq!(code, 0, "{err}");
+            assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+            let action = s.requests_to("/action");
+            assert_eq!(action.len(), 1, "{script}");
+            assert!(!action[0].contains("s3cr3t"), "{script}: {action:?}");
+            assert!(
+                err.contains("warn=header-dropped reason=page-navigation"),
+                "{err}"
+            );
+        }
+    }
+);

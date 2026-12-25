@@ -68,16 +68,20 @@ impl OriginHeaders {
     /// 別オリジンへ出たら以後は元のオリジンへ戻っても付けない
     /// 途中のサイトが選んだ要求に認証情報を貸さないため
     pub fn for_main(&self, url: &Url) -> Option<&HeaderMap> {
-        if !self.headers.is_empty()
-            && url.origin() != self.origin
-            && !self.dropped.swap(true, Ordering::SeqCst)
-        {
+        if url.origin() != self.origin {
+            self.drop_for("cross-origin", url);
+        }
+        self.for_url(url)
+    }
+
+    /// 以後どの要求にも付けない、最初の1回だけ理由と遷移先を通知する
+    pub fn drop_for(&self, reason: &str, url: &Url) {
+        if !self.headers.is_empty() && !self.dropped.swap(true, Ordering::SeqCst) {
             eprintln!(
-                "webgrab: warn=header-dropped reason=cross-origin origin={}",
+                "webgrab: warn=header-dropped reason={reason} origin={}",
                 url.origin().ascii_serialization()
             );
         }
-        self.for_url(url)
     }
 }
 

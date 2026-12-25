@@ -68,9 +68,10 @@ reqwestの自動リダイレクトは無効化（`redirect::Policy::none()`）�
 - 静的経路は手動リダイレクトの各ホップで判定する。robots.txtの取得には付けない
 - render経路はFetch interceptionの`continueRequest`で付ける。CDPの`headers`は全置換なので、Chromeが組んだヘッダーに利用者ヘッダーを足して渡す（同名は利用者の値が優先）。全オリジンに送る`Network.setExtraHTTPHeaders`は使わない
 - ページ本体の要求が一度でも別オリジンへ出たら、以後は元のオリジンへ戻る要求やサブリソースにも付けない。途中のサイトが選んだURLへ、認証済みの要求を出させないためである（A→B→Aの往復を含む）。サブリソースの転送も、連鎖の途中で別オリジンを経由したら同様に扱う
+- render経路でページ本体の要求に付けるのは、最初に開いたURLとそのHTTPリダイレクトだけとする。スクリプト・フォーム・`meta refresh`による遷移では、同一オリジン宛てでも以後の送信をやめる。iframeも`top.location`や`target=_top`で最上位ページを遷移させられ、要求からは誰が始めた遷移か区別できないためである
 - iframe内の要求には、対象オリジンのiframeであっても付けない。同一サイトの別オリジンiframe（別ポート・別サブドメイン）はページ本体と同じFetch interceptionに現れるため、宛先だけで判定すると認証を貸すことになる
 - `--auto-render`は静的経路の`final_url`を描画するが、判定の基準は利用者が指定したURLのままとする
-- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=cross-origin origin=<origin>`を1回だけ出す
+- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=<cross-origin|page-navigation> origin=<遷移先のorigin>`を1回だけ出す
 - 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する
 - OOPIF（別サイトのiframe）・Service Worker・WebSocketの通信はFetch interceptionに現れないため、付かない
 
