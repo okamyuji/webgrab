@@ -35,7 +35,7 @@ pub async fn collect(
     let mut fetched = 0;
     let mut nested_indexes = 0;
     let mut stopped = false;
-    while let Some((url, nested)) = pending.queue.pop_front() {
+    while let Some((url, nested, auth)) = pending.queue.pop_front() {
         if let Some(reason) = budget.stop_reason() {
             warn_skipped(reason, "remaining", pending.remaining() + 1);
             stopped = true;
@@ -43,12 +43,17 @@ pub async fn collect(
         }
         fetched += 1;
         let same_origin = url.origin() == start.origin();
-        match budget.get(&url, base, base.check_robots, same_origin).await {
+        // 別オリジンのsitemapが選んだURLへ認証済みの要求を出さない
+        let auth = auth && same_origin;
+        match budget
+            .get(&url, base, base.check_robots, same_origin, auth)
+            .await
+        {
             // indexの子がまたindexならたどらない（1段だけ）。中身も読まない。
             Ok(xml) if nested && kind(&xml) == Kind::Index => nested_indexes += 1,
             Ok(xml) => {
                 for child in classify(&xml, list, &relative) {
-                    pending.offer(child, true, fetched);
+                    pending.offer(child, true, auth, fetched);
                 }
             }
             Err(e) => warn_failed(&url, &e),
@@ -91,19 +96,20 @@ fn warn_skipped(reason: &str, key: &str, n: usize) {
 /// すべて抱えず、警告も1行にまとめるため）。
 #[derive(Default)]
 struct Pending {
-    queue: VecDeque<(Url, bool)>,
+    /// `(url, nested, auth)`、`auth`は起点のオリジンが挙げたURLか
+    queue: VecDeque<(Url, bool, bool)>,
     dropped: usize,
     gzip: usize,
 }
 
 impl Pending {
-    fn offer(&mut self, url: Url, nested: bool, fetched: usize) {
+    fn offer(&mut self, url: Url, nested: bool, auth: bool, fetched: usize) {
         if url.path().to_ascii_lowercase().ends_with(".gz") {
             self.gzip += 1;
         } else if fetched + self.queue.len() >= MAX_SITEMAPS {
             self.dropped += 1;
         } else {
-            self.queue.push_back((url, nested));
+            self.queue.push_back((url, nested, auth));
         }
     }
 
@@ -125,15 +131,15 @@ async fn initial_sitemaps(
 ) {
     let mut declared = false;
     if let Ok(robots_url) = start.join("/robots.txt")
-        && let Ok(text) = budget.get(&robots_url, base, false, true).await
+        && let Ok(text) = budget.get(&robots_url, base, false, true, false).await
     {
         for url in robots_sitemaps(&text).filter_map(|s| absolute(s, relative)) {
             declared = true;
-            pending.offer(url, false, 0);
+            pending.offer(url, false, true, 0);
         }
     }
     if !declared && let Ok(url) = start.join("/sitemap.xml") {
-        pending.offer(url, false, 0);
+        pending.offer(url, false, true, 0);
     }
 }
 
@@ -187,9 +193,9 @@ impl Budget {
         base: &FetchOptions,
         check_robots: bool,
         same_origin: bool,
+        auth: bool,
     ) -> Result<String, WebgrabError> {
-        // 認証ヘッダーは起点と同一オリジンのsitemapにだけ渡す、robots.txtには付けない
-        let headers = if same_origin && url.path() != "/robots.txt" {
+        let headers = if auth {
             base.headers.clone()
         } else {
             Arc::new(OriginHeaders::parse(url, &[])?)
@@ -618,15 +624,15 @@ mod tests {
     fn pending_holds_up_to_the_limit_and_counts_the_rest() {
         let u = |p: &str| Url::parse(&format!("https://x.test/{p}")).unwrap();
         let mut pending = Pending::default();
-        pending.offer(u("a.xml.GZ"), false, 0);
+        pending.offer(u("a.xml.GZ"), false, true, 0);
         assert_eq!((pending.remaining(), pending.gzip), (0, 1));
         for i in 0..MAX_SITEMAPS {
-            pending.offer(u(&format!("{i}.xml")), true, 1);
+            pending.offer(u(&format!("{i}.xml")), true, false, 1);
         }
         assert_eq!(pending.queue.len(), MAX_SITEMAPS - 1);
         assert_eq!(pending.dropped, 1);
         assert_eq!(pending.remaining(), MAX_SITEMAPS);
-        assert_eq!(pending.queue.front(), Some(&(u("0.xml"), true)));
+        assert_eq!(pending.queue.front(), Some(&(u("0.xml"), true, false)));
     }
 
     #[test]

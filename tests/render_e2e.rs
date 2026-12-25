@@ -736,3 +736,31 @@ e2e!(
         assert!(!data[1].contains("s3cr3t"), "{data:?}");
     }
 );
+
+e2e!(
+    e31_render_header_is_not_lent_to_document_planted_by_sandboxed_iframe,
+    {
+        let other = start(vec![Route::html(
+            "/frame",
+            "<script>var u='http://127.0.0.1:'+location.hash.slice(1)+'/action';\
+         top.location=URL.createObjectURL(new Blob(['<script>fetch(\"'+u+'\",{mode:\"no-cors\",method:\"POST\"})</scr'+'ipt>'],{type:'text/html'}))</script>",
+        )]);
+        let s = start_with(|port| {
+            vec![
+                Route::html(
+                    "/page",
+                    format!(
+                        "<p>page</p><iframe sandbox=\"allow-scripts allow-top-navigation\" src=\"{}\"></iframe>",
+                        other.url(&format!("/frame#{port}"))
+                    ),
+                ),
+                Route::html("/action", ""),
+            ]
+        });
+        render_with_auth(&s.url("/page"));
+        assert!(s.requests_to("/page")[0].contains(AUTH_SENT));
+        let action = s.requests_to("/action");
+        assert_eq!(action.len(), 1, "差し替えが成立していない");
+        assert!(!action[0].contains("s3cr3t"), "{action:?}");
+    }
+);

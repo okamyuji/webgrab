@@ -16,7 +16,6 @@ use crate::error::{ExitCode, Result, WebgrabError};
 use crate::origin_headers::OriginHeaders;
 use crate::renderproxy::{self, HostCache, ProxyState, Resolution};
 use chromiumoxide::browser::{Browser, BrowserConfig};
-use chromiumoxide::cdp::browser_protocol::target::EventTargetCreated;
 use futures::StreamExt;
 use intercept::{Shared, install, lock, netguard_detail, netguard_warn_lines, sync_wait};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,20 +281,6 @@ async fn drive_inner(
     *lock(&shared_holder) = Some(shared.clone());
     let _monitor = AbortOnDrop(monitor);
     let _intercept = AbortOnDrop(intercept);
-    let mut targets = browser
-        .event_listener::<EventTargetCreated>()
-        .await
-        .map_err(|e| render_err("listener failed", e.to_string()))?;
-    let headers = opts.headers.clone();
-    let _popups = AbortOnDrop(tokio::spawn(async move {
-        while let Some(ev) = targets.next().await {
-            // ポップアップはopener経由で、最上位ページを自分の文書に差し替えられる
-            // blob:やabout:blankへの差し替えはinterceptに現れないため、開いた時点で送信をやめる
-            if ev.target_info.can_access_opener {
-                headers.drop_for("popup", &ev.target_info.url);
-            }
-        }
-    }));
 
     let blocked_now = |sh: &Shared| sh.main_blocked.load(Ordering::SeqCst);
     let netguard_err =

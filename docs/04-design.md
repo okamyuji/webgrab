@@ -69,13 +69,12 @@ reqwestの自動リダイレクトは無効化（`redirect::Policy::none()`）�
 - render経路はFetch interceptionの`continueRequest`で付ける。CDPの`headers`は全置換なので、Chromeが組んだヘッダーに利用者ヘッダーを足して渡す（同名は利用者の値が優先）。全オリジンに送る`Network.setExtraHTTPHeaders`は使わない
 - ページ本体の要求が一度でも別オリジンへ出たら、以後は元のオリジンへ戻る要求やサブリソースにも付けない。途中のサイトが選んだURLへ、認証済みの要求を出させないためである（A→B→Aの往復を含む）。サブリソースの転送も、連鎖の途中で別オリジンを経由したら同様に扱う
 - render経路でページ本体の要求に付けるのは、最初に開いたURLとそのHTTPリダイレクトだけとする。スクリプト・フォーム・`meta refresh`による遷移では、同一オリジン宛てでも以後の送信をやめる。iframeも`top.location`や`target=_top`で最上位ページを遷移させられ、要求からは誰が始めた遷移か区別できないためである
-- iframe内の要求には、対象オリジンのiframeであっても付けない。同一サイトの別オリジンiframe（別ポート・別サブドメイン）はページ本体と同じFetch interceptionに現れるため、宛先だけで判定すると認証を貸すことになる
+- render経路のサブリソースには、最初に開いた文書自身が出した要求にだけ付ける。`Network.requestWillBeSent`の`loaderId`が最初の`goto`のものと一致するかで判定する。宛先だけで判定すると、同一サイトの別オリジンiframe、ポップアップ、最上位ページを`blob:`文書に差し替えたサイトへ認証を貸すことになる。対象オリジンのiframeの要求にも付かない
 - `--auto-render`は静的経路の`final_url`を描画するが、判定の基準は利用者が指定したURLのままとする
-- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=<cross-origin|page-navigation|popup> origin=<遷移先またはポップアップのorigin>`を1回だけ出す
-- 元のページを操作できるポップアップ（`opener`を持つもの）が開いたら、以後の送信をやめる。ポップアップは最上位ページを自分の`blob:`文書へ差し替えられ、その遷移はFetch interceptionに現れないためである
+- ページ本体の要求でヘッダーを外したときは、stderrに`warn=header-dropped reason=<cross-origin|page-navigation> origin=<遷移先のorigin>`を1回だけ出す
 - `Referer`が別オリジンの要求には付けない。別オリジンのCSSが`@import`や`url()`で選んだ要求が該当する。`Referer`が無い要求には付ける（`no-referrer`を返すサイトのAPI呼び出しを壊さないため）。このため、`no-referrer`を返す別オリジンのCSSが選んだGETには付く。応答はそのCSSの提供元から読めない
 - `--header`を指定したrender経路ではHTTPキャッシュを無効にする。認証済みの応答がキャッシュに残ると、同一サイトの別オリジンiframeが読めるためである
-- `--map`では、起点ページと、起点と同一オリジンのsitemapに付ける。`Sitemap:`行を読むためのrobots.txtと、別オリジンのsitemapには付けない
+- `--map`では、起点ページと、起点と同一オリジンのsitemapに付ける。`Sitemap:`行を読むためのrobots.txt、別オリジンのsitemap、別オリジンのsitemap indexが挙げたURLには付けない
 - 継続コマンドはstdoutに載るため、値を`<REDACTED>`に置き換えて再現する
 - OOPIF（別サイトのiframe）・Service Worker・WebSocketの通信はFetch interceptionに現れないため、付かない
 

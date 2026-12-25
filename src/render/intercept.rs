@@ -19,7 +19,7 @@ use chromiumoxide::cdp::browser_protocol::network::{
 use chromiumoxide::cdp::browser_protocol::page::FrameId;
 use chromiumoxide::page::Page;
 use futures::{Stream, StreamExt};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,7 +49,9 @@ pub(super) struct Shared {
     pub(super) allow_private: bool,
     pub(super) main_frame: FrameId,
     pub(super) headers: Arc<OriginHeaders>,
-    /// 最初の`goto`の`network_id`、転送の間は変わらない
+    /// 要求の`network_id`から、要求を出した文書の`loaderId`を引く表
+    pub(super) loaders: Mutex<HashMap<String, String>>,
+    /// 最初の`goto`の`network_id`、転送の間は変わらず、開いた文書の`loaderId`と一致する
     pub(super) goto_id: Mutex<Option<String>>,
     /// 転送の途中で一度でも対象オリジンを離れたサブリソース要求の`network_id`
     pub(super) left_origin: Mutex<HashSet<String>>,
@@ -145,9 +147,25 @@ fn referred_by_other(sh: &Shared, ev: &EventRequestPaused) -> bool {
     })
 }
 
+/// 最初に開いた文書自身が出した要求か
+/// iframe・ポップアップ・`blob:`で差し替えられた文書は`loaderId`が異なる
+/// `requestWillBeSent`は`requestPaused`と前後しうるため短く待ち、届かなければ付けない
+async fn sent_by_goto_document(sh: &Shared, id: &str) -> bool {
+    let start = Instant::now();
+    loop {
+        if let Some(loader) = lock(&sh.loaders).get(id) {
+            return lock(&sh.goto_id).as_ref() == Some(loader);
+        }
+        if start.elapsed() >= SYNC_WAIT_MAX {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// 利用者ヘッダーを足した要求ヘッダー全体を返す。付けない要求では`None`（Chrome任せ）
 /// CDPの`headers`は差分でなく全置換なので、元のヘッダーも載せる
-fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
+async fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderEntry>> {
     let url = Url::parse(&ev.request.url).ok()?;
     let id = ev
         .network_id
@@ -156,22 +174,20 @@ fn headers_with_user(sh: &Shared, ev: &EventRequestPaused) -> Option<Vec<HeaderE
     let user = if wait::is_main_navigation(&ev.resource_type, &ev.frame_id, &sh.main_frame) {
         // iframeも最上位ページを遷移させられるため、最初のgotoとその転送以外は信用しない
         if *lock(&sh.goto_id).get_or_insert_with(|| id.clone()) != id {
-            sh.headers.drop_for("page-navigation", url.as_str());
+            sh.headers.drop_for("page-navigation", &url);
         }
         sh.headers.for_main(&url)
-    } else if ev.frame_id != sh.main_frame {
-        // 同一サイトの別オリジンiframeもこのセッションに現れるため、iframe発の要求には付けない
+    } else if sh.headers.for_url(&url).is_none() {
+        // 別オリジンが転送先に選んだ要求へ付けないよう、転送の連鎖ごとに離脱を覚える
+        lock(&sh.left_origin).insert(id);
+        None
+    } else if lock(&sh.left_origin).contains(&id)
+        || referred_by_other(sh, ev)
+        || !sent_by_goto_document(sh, &id).await
+    {
         None
     } else {
-        // 別オリジンが転送先に選んだ要求へ付けないよう、転送の連鎖ごとに離脱を覚える
-        let mut left = lock(&sh.left_origin);
-        let h = sh.headers.for_url(&url);
-        if h.is_none() {
-            left.insert(id);
-            None
-        } else {
-            h.filter(|_| !left.contains(&id) && !referred_by_other(sh, ev))
-        }
+        sh.headers.for_url(&url)
     }?;
     let original = ev.request.headers.inner().as_object()?;
     let kept = original
@@ -206,6 +222,7 @@ pub(super) async fn install(
         allow_private: opts.allow_private,
         main_frame,
         headers: opts.headers.clone(),
+        loaders: Mutex::new(HashMap::new()),
         goto_id: Mutex::new(None),
         left_origin: Mutex::new(HashSet::new()),
     });
@@ -259,6 +276,9 @@ where
         loop {
             tokio::select! {
                 Some(ev) = sent.next() => {
+                    if !sh.headers.is_empty() {
+                        lock(&sh.loaders).insert(ev.request_id.inner().clone(), ev.loader_id.inner().clone());
+                    }
                     lock(&sh.inflight).on_request(ev.request_id.inner(), ev.redirect_response.is_some(), Instant::now());
                 }
                 Some(ev) = fin.next() => { lock(&sh.inflight).on_done(ev.request_id.inner(), Instant::now()); }
@@ -340,7 +360,7 @@ async fn handle_paused(
             .build()
         {
             Ok(mut p) => {
-                p.headers = headers_with_user(&sh, &ev);
+                p.headers = headers_with_user(&sh, &ev).await;
                 let _ = page.execute(p).await;
             }
             Err(_) => {
